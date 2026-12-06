@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<settings>
+    <category label="Addons Stremio">
+        <setting id="stremio_email" type="text" label="E-mail da conta Stremio (opcional)" default=""/>
+        <setting id="stremio_password" type="text" option="hidden" label="Senha da conta Stremio (opcional)" default=""/>
+        <setting type="action" label="Sincronizar addons da conta Stremio agora" action="RunPlugin(plugin://plugin.video.stremiobridge/?action=sync_stremio)"/>
+        <setting type="sep"/>
+        <setting id="addon_url_1" type="text" label="URL manifest.json #1 (ex: BestCine)" default=""/>
+        <setting id="addon_url_2" type="text" label="URL manifest.json #2 (ex: Fenix Flix)" default=""/>
+        <setting id="addon_url_3" type="text" label="URL manifest.json #3 (ex: FrostStream)" default=""/>
+        <setting id="addon_url_4" type="text" label="URL manifest.json #4 (ex: Veyra / Legendas)" default=""/>
+        <setting id="addon_url_5" type="text" label="URL manifest.json #5" default=""/>
+        <setting id="addon_url_6" type="text" label="URL manifest.json #6" default=""/>
+        <setting id="synced_addons_json" type="text" visible="false" default="[]"/>
+    </category>
+    <category label="Interface e Reprodução">
+        <setting id="auto_setup_nimbus" type="bool" label="Instalar e configurar skin Nimbus + TMDb Helper automaticamente" default="true"/>
+        <setting type="action" label="Executar autoconfiguração (Nimbus + TMDb Helper) agora" action="RunPlugin(plugin://plugin.video.stremiobridge/?action=run_setup)"/>
+        <setting id="setup_done" type="bool" visible="false" default="false"/>
+        <setting id="auto_play_first" type="bool" label="Reproduzir primeiro stream HTTP automaticamente" default="false"/>
+        <setting id="request_timeout" type="slider" label="Timeout por addon (segundos)" default="10" range="3,1,30" option="int"/>
+    </category>
+</settings>
