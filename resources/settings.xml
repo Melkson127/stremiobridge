@@ -10,9 +10,26 @@
                         <close>true</close>
                     </control>
                 </setting>
+                <setting id="open_web_config" type="action" label="Gerenciar Configurações pelo Celular (QR Code)" help="Abre uma página temporária na rede Wi-Fi com QR Code para editar conta, addons e reprodução pelo celular.">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.video.stremiobridge/?action=web_config)</data>
+                    <control type="button" format="action">
+                        <close>true</close>
+                    </control>
+                </setting>
             </group>
             <group id="2" label="Conta Stremio (Sincronização)">
-                <setting id="stremio_email" type="string" label="E-mail da conta Stremio" help="Opcional: usado para importar automaticamente todos os addons HTTP da sua conta Stremio.">
+                <setting id="link_stremio_btn" type="action" label="Conectar via Código / QR Code (Facebook, Google, E-mail)" help="Gera um código e QR Code (link.stremio.com) para conectar pelo navegador sem digitar senha no Kodi.">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.video.stremiobridge/?action=link_stremio)</data>
+                    <control type="button" format="action"/>
+                </setting>
+                <setting id="paste_authkey_btn" type="action" label="Conectar via AuthKey manual" help="Cole a authKey da sua sessão do web.stremio.com.">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.video.stremiobridge/?action=set_stremio_authkey)</data>
+                    <control type="button" format="action"/>
+                </setting>
+                <setting id="stremio_email" type="string" label="E-mail da conta Stremio (opcional)" help="Opcional: usado apenas se preferir login tradicional com e-mail e senha.">
                     <level>0</level>
                     <default/>
                     <constraints>
@@ -22,7 +39,7 @@
                         <heading>E-mail da conta Stremio</heading>
                     </control>
                 </setting>
-                <setting id="stremio_password" type="string" label="Senha da conta Stremio" help="Senha da conta Stremio (oculta na tela).">
+                <setting id="stremio_password" type="string" label="Senha da conta Stremio (opcional)" help="Senha da conta Stremio (oculta na tela). Não é necessária ao usar Código / QR Code.">
                     <level>0</level>
                     <default/>
                     <constraints>
@@ -33,10 +50,35 @@
                         <hidden>true</hidden>
                     </control>
                 </setting>
-                <setting id="sync_stremio_btn" type="action" label="Sincronizar addons da conta Stremio agora" help="Faz login em api.strem.io e importa seus addons HTTP.">
+                <setting id="sync_stremio_btn" type="action" label="Sincronizar addons da conta Stremio agora" help="Usa a sessão conectada (ou e-mail/senha) para importar seus addons HTTP.">
                     <level>0</level>
                     <data>RunPlugin(plugin://plugin.video.stremiobridge/?action=sync_stremio)</data>
                     <control type="button" format="action"/>
+                </setting>
+                <setting id="disconnect_stremio_btn" type="action" label="Desconectar conta Stremio" help="Remove a sessão salva (authKey) deste dispositivo.">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.video.stremiobridge/?action=disconnect_stremio)</data>
+                    <control type="button" format="action"/>
+                </setting>
+                <setting id="stremio_auth_key" type="string" label="AuthKey da conta Stremio">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <visible>false</visible>
+                    <control type="edit" format="string">
+                        <hidden>true</hidden>
+                    </control>
+                </setting>
+                <setting id="stremio_connected_account" type="string" label="Conta Stremio conectada">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <visible>false</visible>
+                    <control type="edit" format="string"/>
                 </setting>
                 <setting id="synced_addons_json" type="string" label="Addons sincronizados">
                     <level>0</level>

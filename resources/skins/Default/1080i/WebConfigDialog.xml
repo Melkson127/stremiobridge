@@ -1,0 +1,178 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<window>
+    <defaultcontrol always="true">100</defaultcontrol>
+    <animation effect="fade" start="0" end="100" time="160">WindowOpen</animation>
+    <animation effect="fade" start="100" end="0" time="120">WindowClose</animation>
+    <coordinates>
+        <system>1</system>
+        <left>0</left>
+        <top>0</top>
+    </coordinates>
+    <controls>
+        <!-- Fullscreen dark backdrop -->
+        <control type="image">
+            <left>0</left>
+            <top>0</top>
+            <width>1920</width>
+            <height>1080</height>
+            <texture colordiffuse="E606080D">white.png</texture>
+        </control>
+
+        <!-- Main Modal Card -->
+        <control type="group">
+            <left>360</left>
+            <top>170</top>
+            <width>1200</width>
+            <height>740</height>
+
+            <!-- Outer subtle border glow -->
+            <control type="image">
+                <left>-2</left>
+                <top>-2</top>
+                <width>1204</width>
+                <height>744</height>
+                <texture border="16" colordiffuse="334FC3F7">card.png</texture>
+            </control>
+            <!-- Card surface -->
+            <control type="image">
+                <left>0</left>
+                <top>0</top>
+                <width>1200</width>
+                <height>740</height>
+                <texture border="16" colordiffuse="F5111620">card.png</texture>
+            </control>
+
+            <!-- Header -->
+            <control type="label">
+                <left>48</left>
+                <top>36</top>
+                <width>1104</width>
+                <height>44</height>
+                <font>font14</font>
+                <textcolor>FFFFFFFF</textcolor>
+                <label>[B]Configurar Stremio Bridge pelo Celular[/B]</label>
+            </control>
+            <control type="label">
+                <left>48</left>
+                <top>84</top>
+                <width>1104</width>
+                <height>32</height>
+                <font>font12</font>
+                <textcolor>FF90A4AE</textcolor>
+                <label>Gerencie conta Stremio (Facebook/Google), URLs de addons e reprodução pelo navegador</label>
+            </control>
+
+            <!-- Divider -->
+            <control type="image">
+                <left>48</left>
+                <top>132</top>
+                <width>1104</width>
+                <height>1</height>
+                <texture colordiffuse="26FFFFFF">white.png</texture>
+            </control>
+
+            <!-- Left Column: QR Code -->
+            <control type="image">
+                <left>56</left>
+                <top>174</top>
+                <width>360</width>
+                <height>360</height>
+                <texture border="16" colordiffuse="FFFFFFFF">card.png</texture>
+            </control>
+            <control type="image">
+                <left>76</left>
+                <top>194</top>
+                <width>320</width>
+                <height>320</height>
+                <aspectratio>keep</aspectratio>
+                <texture>$INFO[Window.Property(webcfg.qrcode)]</texture>
+            </control>
+            <control type="label">
+                <left>56</left>
+                <top>548</top>
+                <width>360</width>
+                <height>30</height>
+                <font>font12</font>
+                <textcolor>FF90A4AE</textcolor>
+                <align>center</align>
+                <label>Escaneie na mesma rede Wi-Fi</label>
+            </control>
+
+            <!-- Right Column: Instructions + URL -->
+            <control type="label">
+                <left>460</left>
+                <top>180</top>
+                <width>690</width>
+                <height>34</height>
+                <font>font13</font>
+                <textcolor>FFE0E0E0</textcolor>
+                <label>[B]1.[/B] Conecte o celular na mesma rede Wi-Fi do Kodi.</label>
+            </control>
+            <control type="label">
+                <left>460</left>
+                <top>232</top>
+                <width>690</width>
+                <height>34</height>
+                <font>font13</font>
+                <textcolor>FFE0E0E0</textcolor>
+                <label>[B]2.[/B] Escaneie o QR Code ou abra este endereço no navegador:</label>
+            </control>
+            <control type="image">
+                <left>460</left>
+                <top>280</top>
+                <width>690</width>
+                <height>74</height>
+                <texture border="16" colordiffuse="264FC3F7">pill.png</texture>
+            </control>
+            <control type="label">
+                <left>480</left>
+                <top>280</top>
+                <width>650</width>
+                <height>74</height>
+                <font>font12</font>
+                <textcolor>FF4FC3F7</textcolor>
+                <aligny>center</aligny>
+                <label>[B]$INFO[Window.Property(webcfg.url)][/B]</label>
+            </control>
+
+            <control type="label">
+                <left>460</left>
+                <top>384</top>
+                <width>690</width>
+                <height>78</height>
+                <font>font12</font>
+                <textcolor>FFB0BEC5</textcolor>
+                <wrapmultiline>true</wrapmultiline>
+                <label>[B]3.[/B] Edite suas URLs de addons, conecte sua conta Stremio (Facebook/Google) ou ajuste a reprodução pelo celular. Quando terminar, feche esta janela.</label>
+            </control>
+
+            <!-- Live Status -->
+            <control type="label">
+                <left>460</left>
+                <top>500</top>
+                <width>690</width>
+                <height>44</height>
+                <font>font12</font>
+                <textcolor>FF80CBC4</textcolor>
+                <wrapmultiline>true</wrapmultiline>
+                <label>$INFO[Window.Property(webcfg.status)]</label>
+            </control>
+
+            <!-- Close Button -->
+            <control type="button" id="100">
+                <left>900</left>
+                <top>646</top>
+                <width>252</width>
+                <height>56</height>
+                <font>font13</font>
+                <textcolor>FFFFFFFF</textcolor>
+                <focusedcolor>FF06080D</focusedcolor>
+                <align>center</align>
+                <aligny>center</aligny>
+                <texturefocus border="16" colordiffuse="FF4FC3F7">pill.png</texturefocus>
+                <texturenofocus border="16" colordiffuse="33FFFFFF">pill.png</texturenofocus>
+                <label>Concluir / Fechar</label>
+            </control>
+        </control>
+    </controls>
+</window>

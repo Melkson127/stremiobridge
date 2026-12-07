@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, quote, urlencode
 from urllib.request import Request, urlopen
 
 STREMIO_API_BASE = "https://api.strem.io/api"
+STREMIO_LINK_API_BASE = "https://link.stremio.com/api/v2"
 CINEMETA_BASE = "https://v3-cinemeta.strem.io"
 DEFAULT_USER_AGENT = "StremioBridge/1.4 (Kodi)"
 
@@ -808,8 +809,8 @@ def gather_subtitles(addons, media_type, video_id, timeout=10):
     return subs
 
 
-def stremio_login_and_sync(email, password, timeout=15):
-    """Authenticate against api.strem.io and return the user's add-on transportUrls."""
+def stremio_login(email, password, timeout=15):
+    """Authenticate with email/password against api.strem.io and return (auth_key, user)."""
     login_resp = _http_json(
         f"{STREMIO_API_BASE}/login",
         method="POST",
@@ -821,13 +822,86 @@ def stremio_login_and_sync(email, password, timeout=15):
     if not auth_key:
         err = (login_resp.get("error") or {}).get("message") or "Falha no login Stremio"
         raise RuntimeError(err)
+    return auth_key, (result.get("user") or {})
 
+
+def stremio_create_link_code(timeout=15):
+    """Request a Stremio TV/device pairing code and QR code URL from link.stremio.com."""
+    resp = _http_json(
+        f"{STREMIO_LINK_API_BASE}/create?type=Create",
+        method="GET",
+        timeout=timeout,
+    )
+    result = resp.get("result") or {}
+    code = (result.get("code") or "").strip()
+    link = (result.get("link") or "").strip()
+    if not code or not link:
+        err = (resp.get("error") or {}).get("message") or "Falha ao gerar código de pareamento"
+        raise RuntimeError(err)
+    return {
+        "code": code,
+        "link": link,
+        "qrcode": (result.get("qrcode") or "").strip(),
+    }
+
+
+def stremio_read_link_code(code, timeout=10):
+    """Poll link.stremio.com for pairing completion; returns None while pending, else {authKey, user}."""
+    clean_code = quote((code or "").strip())
+    if not clean_code:
+        raise ValueError("Código de pareamento vazio")
+    url = f"{STREMIO_LINK_API_BASE}/read?type=Read&code={clean_code}"
+    try:
+        resp = _http_json(url, method="GET", timeout=timeout)
+    except HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+            resp = json.loads(body)
+        except Exception:
+            raise exc
+    err = resp.get("error") or {}
+    if err:
+        if err.get("code") == 101:
+            return None
+        raise RuntimeError(err.get("message") or "Falha ao verificar código de pareamento")
+    result = resp.get("result") or {}
+    auth_key = (result.get("authKey") or "").strip()
+    if not auth_key:
+        return None
+    return {
+        "authKey": auth_key,
+        "user": result.get("user") or {},
+    }
+
+
+def stremio_get_user(auth_key, timeout=15):
+    """Return user profile metadata for an active Stremio authKey."""
+    resp = _http_json(
+        f"{STREMIO_API_BASE}/getUser",
+        method="POST",
+        payload={"type": "GetUser", "authKey": auth_key},
+        timeout=timeout,
+    )
+    err = resp.get("error") or {}
+    if err:
+        raise RuntimeError(err.get("message") or "Sessão Stremio inválida ou expirada")
+    return resp.get("result") or {}
+
+
+def stremio_get_addons(auth_key, timeout=15):
+    """Fetch HTTP/HTTPS add-on transportUrls from api.strem.io using an authKey."""
+    clean_key = (auth_key or "").strip()
+    if not clean_key:
+        raise ValueError("authKey vazia")
     col_resp = _http_json(
         f"{STREMIO_API_BASE}/addonCollectionGet",
         method="POST",
-        payload={"type": "AddonCollectionGet", "authKey": auth_key, "update": True},
+        payload={"type": "AddonCollectionGet", "authKey": clean_key, "update": True},
         timeout=timeout,
     )
+    err = col_resp.get("error") or {}
+    if err:
+        raise RuntimeError(err.get("message") or "Falha ao obter addons da conta Stremio")
     addons = (col_resp.get("result") or {}).get("addons") or []
     urls = []
     for entry in addons:
@@ -835,3 +909,9 @@ def stremio_login_and_sync(email, password, timeout=15):
         if t_url and t_url.startswith(("http://", "https://")):
             urls.append(t_url)
     return urls
+
+
+def stremio_login_and_sync(email, password, timeout=15):
+    """Authenticate against api.strem.io and return the user's add-on transportUrls."""
+    auth_key, _user = stremio_login(email, password, timeout=timeout)
+    return stremio_get_addons(auth_key, timeout=timeout)

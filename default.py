@@ -507,11 +507,20 @@ def action_manage_addons():
     _apply_addon_art(add_li, fallback_icon="DefaultAddSource.png")
     xbmcplugin.addDirectoryItem(HANDLE, _plugin_url(action="add_addon"), add_li, isFolder=False)
 
-    sync_li = xbmcgui.ListItem("[B][COLOR FF80CBC4]Sincronizar Addons da Conta Stremio[/COLOR][/B]")
+    connected = (ADDON.getSetting("stremio_connected_account") or "").strip()
+    has_session = bool((ADDON.getSetting("stremio_auth_key") or "").strip())
+    if has_session:
+        sync_label = f"[B][COLOR FF80CBC4]Sincronizar Conta Stremio ({connected or 'Conectada'})[/COLOR][/B]"
+        sync_plot = "Sincronize seus addons HTTP com 1 clique ou gerencie a conta Stremio conectada (Facebook, Google ou E-mail)."
+    else:
+        sync_label = "[B][COLOR FF80CBC4]Conectar / Sincronizar Conta Stremio[/COLOR][/B]"
+        sync_plot = "Conecte via Código/QR Code (Facebook, Google, E-mail), AuthKey ou E-mail/Senha para importar seus addons HTTP."
+
+    sync_li = xbmcgui.ListItem(sync_label)
     _set_video_info(
         sync_li,
         title="Sincronizar Conta Stremio",
-        plot="Importe automaticamente todos os addons HTTP da sua conta Stremio (api.strem.io) com suas respectivas imagens.",
+        plot=sync_plot,
     )
     _apply_addon_art(sync_li, fallback_icon="DefaultNetwork.png")
     xbmcplugin.addDirectoryItem(HANDLE, _plugin_url(action="sync_stremio_prompt"), sync_li, isFolder=False)
@@ -745,6 +754,13 @@ def action_config_menu():
             "Reaplica skin Nimbus, aba Home unificada com listas dos addons, Continuar Assistindo, TMDb Helper em PT-BR e YouTube otimizado.",
             "DefaultAddonProgram.png",
             _plugin_url(action="run_setup"),
+            False,
+        ),
+        (
+            "[B][COLOR FF80CBC4]Gerenciar Configurações pelo Celular (QR Code)[/COLOR][/B]",
+            "Gera um QR Code para editar conta Stremio, URLs de addons e opções de reprodução direto do navegador do celular.",
+            "DefaultNetwork.png",
+            _plugin_url(action="web_config"),
             False,
         ),
         (
@@ -1719,37 +1735,281 @@ def action_play(params):
         xbmc.Player().play(final_url, li)
 
 
-def action_sync_stremio(prompt_if_empty=False):
-    email = (ADDON.getSetting("stremio_email") or "").strip()
-    password = ADDON.getSetting("stremio_password") or ""
-    if prompt_if_empty:
-        dlg = xbmcgui.Dialog()
-        email = (dlg.input("E-mail da conta Stremio", defaultt=email) or "").strip()
-        if not email:
-            return
-        password = dlg.input(
-            "Senha da conta Stremio",
-            defaultt=password,
-            option=getattr(xbmcgui, "ALPHANUM_HIDE_INPUT", 0),
-        ) or ""
-        if not password:
-            return
-        ADDON.setSetting("stremio_email", email)
-        ADDON.setSetting("stremio_password", password)
+def _save_stremio_session(auth_key, user=None):
+    ADDON.setSetting("stremio_auth_key", (auth_key or "").strip())
+    email = ((user or {}).get("email") or "").strip()
+    if email:
+        ADDON.setSetting("stremio_connected_account", email)
 
-    if not email or not password:
-        _notify("Stremio Bridge", "Informe e-mail e senha do Stremio primeiro", xbmcgui.NOTIFICATION_WARNING)
-        return
+
+def _clear_stremio_session():
+    ADDON.setSetting("stremio_auth_key", "")
+    ADDON.setSetting("stremio_connected_account", "")
+
+
+def _sync_addons_with_auth_key(auth_key):
+    urls = stremio.stremio_get_addons(auth_key)
+    ADDON.setSetting("synced_addons_json", json.dumps(urls))
+    watch_history.invalidate_manifest_cache(_get_data_dir())
     try:
-        urls = stremio.stremio_login_and_sync(email, password)
-        ADDON.setSetting("synced_addons_json", json.dumps(urls))
-        watch_history.invalidate_manifest_cache(_get_data_dir())
+        _setup_wizard().refresh_nimbus_widgets(reload_skin=True)
+    except Exception:
+        pass
+    _notify("Stremio Bridge", f"{len(urls)} addon(s) sincronizado(s) na Home!")
+    xbmc.executebuiltin("Container.Refresh")
+
+
+def action_link_stremio():
+    from resources.lib import link_dialog
+
+    try:
+        auth = link_dialog.prompt_link_code_auth(
+            ADDON.getAddonInfo("path"),
+            stremio.stremio_create_link_code,
+            stremio.stremio_read_link_code,
+        )
+    except Exception as exc:
+        _notify("Stremio Bridge", f"Erro no pareamento: {exc}", xbmcgui.NOTIFICATION_ERROR)
+        return
+
+    if not auth or not auth.get("authKey"):
+        _notify("Stremio Bridge", "Pareamento cancelado ou expirado.")
+        return
+
+    auth_key = auth["authKey"]
+    user = auth.get("user") or {}
+    if not user.get("email"):
         try:
-            _setup_wizard().refresh_nimbus_widgets(reload_skin=True)
+            user = stremio.stremio_get_user(auth_key)
         except Exception:
             pass
-        _notify("Stremio Bridge", f"{len(urls)} addon(s) sincronizado(s) na Home!")
-        xbmc.executebuiltin("Container.Refresh")
+    _save_stremio_session(auth_key, user)
+    try:
+        _sync_addons_with_auth_key(auth_key)
+    except Exception as exc:
+        _notify("Stremio Bridge", f"Erro ao sincronizar: {exc}", xbmcgui.NOTIFICATION_ERROR)
+
+
+def action_set_stremio_authkey():
+    dlg = xbmcgui.Dialog()
+    current_key = (ADDON.getSetting("stremio_auth_key") or "").strip()
+    auth_key = (dlg.input("AuthKey da conta Stremio (web.stremio.com)", defaultt=current_key) or "").strip()
+    if not auth_key:
+        return
+    user = {}
+    try:
+        user = stremio.stremio_get_user(auth_key)
+    except Exception:
+        pass
+    try:
+        _sync_addons_with_auth_key(auth_key)
+        _save_stremio_session(auth_key, user)
+    except Exception as exc:
+        _notify("Stremio Bridge", f"AuthKey inválida ou erro ao sincronizar: {exc}", xbmcgui.NOTIFICATION_ERROR)
+
+
+def action_disconnect_stremio():
+    _clear_stremio_session()
+    _notify("Stremio Bridge", "Conta Stremio desconectada.")
+    xbmc.executebuiltin("Container.Refresh")
+
+
+def action_web_config():
+    from resources.lib import web_config
+
+    status_hook = {"fn": None}
+
+    def _set_status(msg):
+        fn = status_hook.get("fn")
+        if fn:
+            try:
+                fn(msg)
+            except Exception:
+                pass
+
+    def _get_state():
+        state = {k: (ADDON.getSetting(k) or "") for k in web_config.EDITABLE_SETTINGS}
+        state["auth_key"] = (ADDON.getSetting("stremio_auth_key") or "").strip()
+        state["connected_account"] = (ADDON.getSetting("stremio_connected_account") or "").strip()
+        try:
+            state["synced_addons"] = json.loads(ADDON.getSetting("synced_addons_json") or "[]")
+        except Exception:
+            state["synced_addons"] = []
+        return state
+
+    def _save_settings(payload):
+        for key in web_config.EDITABLE_SETTINGS:
+            if key not in payload:
+                continue
+            val = payload[key]
+            if key in web_config.BOOL_SETTINGS:
+                norm = "true" if str(val).lower() in ("true", "1", "yes", "on") else "false"
+            elif key in web_config.INT_SETTINGS:
+                lo, hi, default = web_config.INT_SETTINGS[key]
+                parsed = _safe_int(val, default)
+                if parsed is None:
+                    parsed = default
+                norm = str(max(lo, min(hi, parsed)))
+            else:
+                norm = str(val or "").strip()
+            ADDON.setSetting(key, norm)
+        watch_history.invalidate_manifest_cache(_get_data_dir())
+        _set_status("Configurações salvas pelo celular!")
+        return "Configurações salvas no Kodi!"
+
+    def _sync_now():
+        auth_key = (ADDON.getSetting("stremio_auth_key") or "").strip()
+        if not auth_key:
+            raise RuntimeError("Conecte sua conta Stremio primeiro.")
+        urls = stremio.stremio_get_addons(auth_key)
+        ADDON.setSetting("synced_addons_json", json.dumps(urls))
+        watch_history.invalidate_manifest_cache(_get_data_dir())
+        _set_status(f"{len(urls)} addon(s) sincronizado(s) pelo celular!")
+        return f"{len(urls)} addon(s) sincronizado(s)!"
+
+    def _set_authkey(key):
+        clean = (key or "").strip()
+        if not clean:
+            raise ValueError("AuthKey vazia")
+        user = {}
+        try:
+            user = stremio.stremio_get_user(clean)
+        except Exception:
+            pass
+        urls = stremio.stremio_get_addons(clean)
+        ADDON.setSetting("synced_addons_json", json.dumps(urls))
+        _save_stremio_session(clean, user)
+        watch_history.invalidate_manifest_cache(_get_data_dir())
+        _set_status(f"Conta conectada! {len(urls)} addon(s) sincronizado(s).")
+        return f"Conta conectada! {len(urls)} addon(s) sincronizado(s)."
+
+    def _disconnect():
+        _clear_stremio_session()
+        _set_status("Conta Stremio desconectada pelo celular.")
+
+    def _link_poll(code):
+        auth = stremio.stremio_read_link_code(code)
+        if not auth or not auth.get("authKey"):
+            return {"authorized": False}
+        auth_key = auth["authKey"]
+        user = auth.get("user") or {}
+        if not user.get("email"):
+            try:
+                user = stremio.stremio_get_user(auth_key)
+            except Exception:
+                pass
+        urls = stremio.stremio_get_addons(auth_key)
+        ADDON.setSetting("synced_addons_json", json.dumps(urls))
+        _save_stremio_session(auth_key, user)
+        watch_history.invalidate_manifest_cache(_get_data_dir())
+        _set_status(f"Conta autorizada! {len(urls)} addon(s) sincronizado(s).")
+        return {"authorized": True, "message": f"Conectado! {len(urls)} addon(s) sincronizado(s)."}
+
+    callbacks = {
+        "get_state": _get_state,
+        "save_settings": _save_settings,
+        "sync_now": _sync_now,
+        "set_authkey": _set_authkey,
+        "disconnect": _disconnect,
+        "link_start": stremio.stremio_create_link_code,
+        "link_poll": _link_poll,
+        "set_status_hook": lambda fn: status_hook.__setitem__("fn", fn),
+    }
+
+    web_config.prompt_web_config(ADDON.getAddonInfo("path"), callbacks)
+    watch_history.invalidate_manifest_cache(_get_data_dir())
+    try:
+        _setup_wizard().refresh_nimbus_widgets(reload_skin=True)
+    except Exception:
+        pass
+    xbmc.executebuiltin("Container.Refresh")
+
+
+def _prompt_email_password_sync():
+    email = (ADDON.getSetting("stremio_email") or "").strip()
+    password = ADDON.getSetting("stremio_password") or ""
+    dlg = xbmcgui.Dialog()
+    email = (dlg.input("E-mail da conta Stremio", defaultt=email) or "").strip()
+    if not email:
+        return
+    password = dlg.input(
+        "Senha da conta Stremio",
+        defaultt=password,
+        option=getattr(xbmcgui, "ALPHANUM_HIDE_INPUT", 0),
+    ) or ""
+    if not password:
+        return
+    ADDON.setSetting("stremio_email", email)
+    ADDON.setSetting("stremio_password", password)
+    try:
+        auth_key, user = stremio.stremio_login(email, password)
+        _save_stremio_session(auth_key, user or {"email": email})
+        _sync_addons_with_auth_key(auth_key)
+    except Exception as exc:
+        _notify("Stremio Bridge", f"Erro ao sincronizar: {exc}", xbmcgui.NOTIFICATION_ERROR)
+
+
+def action_sync_stremio(prompt_if_empty=False):
+    auth_key = (ADDON.getSetting("stremio_auth_key") or "").strip()
+    connected = (ADDON.getSetting("stremio_connected_account") or "").strip()
+
+    if prompt_if_empty:
+        dlg = xbmcgui.Dialog()
+        if auth_key:
+            title = f"Conta Stremio ({connected or 'Conectada'})"
+            choice = dlg.select(
+                title,
+                [
+                    "Sincronizar addons agora",
+                    "Conectar outra conta (Código / QR Code)",
+                    "Desconectar conta",
+                ],
+            )
+            if choice == 0:
+                pass
+            elif choice == 1:
+                action_link_stremio()
+                return
+            elif choice == 2:
+                action_disconnect_stremio()
+                return
+            else:
+                return
+        else:
+            choice = dlg.select(
+                "Conectar Conta Stremio",
+                [
+                    "Código / QR Code (Facebook, Google, E-mail) — Recomendado",
+                    "E-mail e Senha do Stremio",
+                    "Colar AuthKey manualmente",
+                ],
+            )
+            if choice == 0:
+                action_link_stremio()
+            elif choice == 1:
+                _prompt_email_password_sync()
+            elif choice == 2:
+                action_set_stremio_authkey()
+            return
+
+    if auth_key:
+        try:
+            _sync_addons_with_auth_key(auth_key)
+            return
+        except Exception as exc:
+            _clear_stremio_session()
+            _notify("Stremio Bridge", f"Sessão expirada ({exc}). Reconecte sua conta.", xbmcgui.NOTIFICATION_WARNING)
+            return
+
+    email = (ADDON.getSetting("stremio_email") or "").strip()
+    password = ADDON.getSetting("stremio_password") or ""
+    if not email or not password:
+        _notify("Stremio Bridge", "Conecte via Código/QR Code ou informe e-mail e senha primeiro", xbmcgui.NOTIFICATION_WARNING)
+        return
+    try:
+        auth_key, user = stremio.stremio_login(email, password)
+        _save_stremio_session(auth_key, user or {"email": email})
+        _sync_addons_with_auth_key(auth_key)
     except Exception as exc:
         _notify("Stremio Bridge", f"Erro ao sincronizar: {exc}", xbmcgui.NOTIFICATION_ERROR)
 
@@ -1814,6 +2074,14 @@ def main():
         action_sync_stremio(prompt_if_empty=False)
     elif action == "sync_stremio_prompt":
         action_sync_stremio(prompt_if_empty=True)
+    elif action == "link_stremio":
+        action_link_stremio()
+    elif action == "set_stremio_authkey":
+        action_set_stremio_authkey()
+    elif action == "disconnect_stremio":
+        action_disconnect_stremio()
+    elif action == "web_config":
+        action_web_config()
     elif action == "run_setup":
         action_run_setup()
     elif action == "open_settings":

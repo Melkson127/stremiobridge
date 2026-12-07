@@ -1180,5 +1180,158 @@ class RouterStubTests(unittest.TestCase):
         self.assertIn("Abertura", skip_overlay.label_for_segment("intro"))
 
 
+class StremioLinkAuthTests(unittest.TestCase):
+    def test_create_and_read_link_code_and_sync_with_auth_key(self):
+        with patch.object(
+            stremio,
+            "_http_json",
+            return_value={
+                "result": {
+                    "success": True,
+                    "code": "58NN",
+                    "link": "https://link.stremio.com/58NN",
+                    "qrcode": "https://link.stremio.com/qr?data=https%3A%2F%2Flink.stremio.com%2F58NN",
+                }
+            },
+        ):
+            created = stremio.stremio_create_link_code()
+        self.assertEqual(created["code"], "58NN")
+        self.assertEqual(created["link"], "https://link.stremio.com/58NN")
+        self.assertIn("qr?data=", created["qrcode"])
+
+        # Pending state (error code 101) returns None
+        with patch.object(
+            stremio,
+            "_http_json",
+            return_value={"error": {"code": 101, "message": "Invalid or expired token"}},
+        ):
+            self.assertIsNone(stremio.stremio_read_link_code("58NN"))
+
+        # Authorized state returns authKey and user
+        with patch.object(
+            stremio,
+            "_http_json",
+            return_value={
+                "result": {
+                    "authKey": "fb_auth_key_123",
+                    "user": {"email": "fbuser@example.com"},
+                }
+            },
+        ):
+            auth = stremio.stremio_read_link_code("58NN")
+        self.assertEqual(auth["authKey"], "fb_auth_key_123")
+        self.assertEqual(auth["user"]["email"], "fbuser@example.com")
+
+        # Sync addons using authKey alone filters only HTTP/HTTPS URLs
+        with patch.object(
+            stremio,
+            "_http_json",
+            return_value={
+                "result": {
+                    "addons": [
+                        {"transportUrl": "https://addon1.example/manifest.json"},
+                        {"transportUrl": "stremio://local/manifest.json"},
+                        {"transportUrl": "http://127.0.0.1:7000/manifest.json"},
+                    ]
+                }
+            },
+        ):
+            urls = stremio.stremio_get_addons("fb_auth_key_123")
+        self.assertEqual(
+            urls,
+            [
+                "https://addon1.example/manifest.json",
+                "http://127.0.0.1:7000/manifest.json",
+            ],
+        )
+
+    def test_login_and_sync_backwards_compatible(self):
+        responses = [
+            {"result": {"authKey": "key_abc", "user": {"email": "u@example.com"}}},
+            {"result": {"addons": [{"transportUrl": "https://a.test/manifest.json"}]}},
+        ]
+        with patch.object(stremio, "_http_json", side_effect=responses):
+            urls = stremio.stremio_login_and_sync("u@example.com", "secret")
+        self.assertEqual(urls, ["https://a.test/manifest.json"])
+
+    def test_link_dialog_xml_and_settings_xml_valid(self):
+        import xml.etree.ElementTree as ET
+
+        xml_file = os.path.join(ROOT_DIR, "resources", "skins", "Default", "1080i", "LinkAccountDialog.xml")
+        self.assertTrue(os.path.isfile(xml_file))
+        root = ET.parse(xml_file).getroot()
+        self.assertEqual(root.tag, "window")
+        ids = {el.attrib.get("id") for el in root.findall(".//control") if "id" in el.attrib}
+        self.assertIn("100", ids)
+
+        settings_file = os.path.join(ROOT_DIR, "resources", "settings.xml")
+        s_root = ET.parse(settings_file).getroot()
+        setting_ids = {el.attrib.get("id") for el in s_root.findall(".//setting") if "id" in el.attrib}
+        self.assertTrue(
+            {"stremio_auth_key", "stremio_connected_account", "link_stremio_btn", "paste_authkey_btn", "disconnect_stremio_btn", "open_web_config"}.issubset(
+                setting_ids
+            )
+        )
+
+    def test_web_config_server_and_xml(self):
+        import urllib.error
+        import urllib.request
+        import xml.etree.ElementTree as ET
+        from resources.lib import web_config
+
+        xml_file = os.path.join(ROOT_DIR, "resources", "skins", "Default", "1080i", "WebConfigDialog.xml")
+        self.assertTrue(os.path.isfile(xml_file))
+        root = ET.parse(xml_file).getroot()
+        self.assertEqual(root.tag, "window")
+        ids = {el.attrib.get("id") for el in root.findall(".//control") if "id" in el.attrib}
+        self.assertIn("100", ids)
+
+        saved = {}
+        callbacks = {
+            "get_state": lambda: {
+                "auth_key": "k1",
+                "connected_account": "fb@example.com",
+                "synced_addons": ["https://a.test/manifest.json"],
+                "addon_url_1": "https://m.test/manifest.json",
+                "auto_play_first": "true",
+            },
+            "save_settings": lambda data: saved.update(data) or "OK",
+            "sync_now": lambda: "1 addon(s)",
+            "set_authkey": lambda k: f"set:{k}",
+            "disconnect": lambda: None,
+            "link_start": lambda: {"code": "ABCD", "link": "https://link.stremio.com/ABCD"},
+            "link_poll": lambda c: {"authorized": False},
+            "set_status_hook": lambda fn: None,
+        }
+        srv = web_config.WebConfigServer(callbacks, host="127.0.0.1", port=0, token="tok123", public_ip="127.0.0.1")
+        srv.start()
+        try:
+            # Missing/wrong token is rejected with 403
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{srv.port}/?t=wrong")
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Valid token serves HTML page with current state
+            with urllib.request.urlopen(srv.url) as resp:
+                html_body = resp.read().decode("utf-8")
+            self.assertIn("fb@example.com", html_body)
+            self.assertIn("https://m.test/manifest.json", html_body)
+
+            # POST /api/save persists settings via callback
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{srv.port}/api/save?t=tok123",
+                data=json.dumps({"addon_url_1": "https://new.test/manifest.json", "auto_play_first": "false"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req) as resp:
+                res_json = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(res_json["ok"])
+            self.assertEqual(saved["addon_url_1"], "https://new.test/manifest.json")
+            self.assertEqual(saved["auto_play_first"], "false")
+        finally:
+            srv.stop()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
