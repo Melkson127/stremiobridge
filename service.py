@@ -10,7 +10,7 @@ import xbmcaddon
 import xbmcgui
 import xbmcvfs
 
-from resources.lib import setup_wizard, stremio, trailer_resolver, watch_history
+from resources.lib import intro_skipper, setup_wizard, skip_overlay, stremio, trailer_resolver, watch_history
 
 LOADING_TITLE_PROP = "stremiobridge.loading_title"
 LOADING_TS_PROP = "stremiobridge.loading_ts"
@@ -40,11 +40,244 @@ class _PlaybackTracker(xbmc.Player):
         self._trailer_token = 0
         self._last_trailer_req = ""
         self._playing_trailer = False
+        self._skip_lock = threading.Lock()
+        self._skip_session_id = 0
+        self._skip_started_key = ""
+        self._skip_segments = []
+        self._handled_skip_kinds = set()
+        self._skip_overlay = None
+        self._skip_overlay_start = 0.0
+        self._skip_overlay_end = 0.0
+        self._next_ep_cache = None
 
     def shutdown(self):
         with self._trailer_lock:
             self._trailer_token += 1
+        self._reset_skip_state()
         self._clear_loading_overlay()
+
+    def _close_skip_overlay(self):
+        with self._skip_lock:
+            ov = self._skip_overlay
+            self._skip_overlay = None
+            self._skip_overlay_start = 0.0
+            self._skip_overlay_end = 0.0
+        if ov is not None:
+            try:
+                ov.close()
+            except Exception:
+                pass
+
+    def _reset_skip_state(self):
+        self._close_skip_overlay()
+        with self._skip_lock:
+            self._skip_session_id += 1
+            self._skip_started_key = ""
+            self._skip_segments = []
+            self._handled_skip_kinds = set()
+            self._next_ep_cache = None
+
+    def _get_skip_settings(self):
+        try:
+            addon = xbmcaddon.Addon()
+            mode = (addon.getSetting("skip_intro_mode") or "button").strip().lower()
+            if mode not in ("button", "auto", "off"):
+                mode = "button"
+            recap_on = addon.getSetting("skip_recap_enabled") != "false"
+            credits_on = addon.getSetting("skip_credits_next_ep") != "false"
+            raw_ms = addon.getSetting("skip_intro_safety_ms")
+            safety_secs = max(0.0, min(3.0, float(raw_ms) / 1000.0)) if raw_ms else 0.5
+            return mode, recap_on, credits_on, safety_secs
+        except Exception:
+            return "button", True, True, 0.5
+
+    def _start_skip_lookup(self, item, total_time=0.0):
+        mode, _, credits_on, _ = self._get_skip_settings()
+        self._reset_skip_state()
+        if mode == "off" or not item:
+            return
+        if item.get("media_type") != "series":
+            return
+        imdb_id = (item.get("imdb") or "").strip()
+        season = item.get("season")
+        episode = item.get("episode")
+        if not imdb_id or season is None or episode is None:
+            return
+
+        with self._skip_lock:
+            session_id = self._skip_session_id
+            self._skip_started_key = str(item.get("key") or "")
+
+        base_url = item.get("base_url") or ""
+
+        def _worker():
+            try:
+                segs = intro_skipper.get_segments(
+                    self.data_dir,
+                    imdb_id,
+                    season,
+                    episode,
+                    total_time=total_time,
+                    timeout=4,
+                )
+            except Exception as exc:
+                xbmc.log(f"[plugin.video.stremiobridge] Skip lookup error: {exc}", xbmc.LOGWARNING)
+                return
+
+            next_ep = None
+            if credits_on and any(s.get("kind") == "outro" for s in segs):
+                try:
+                    next_ep = stremio.find_next_episode(imdb_id, season, episode, base_url=base_url, timeout=5)
+                except Exception:
+                    next_ep = None
+
+            with self._skip_lock:
+                if session_id != self._skip_session_id:
+                    return
+                self._skip_segments = segs
+                self._next_ep_cache = next_ep
+
+            if segs:
+                desc = ", ".join(f"{s['kind']} {s['start']:.0f}-{s['end']:.0f}s ({s['source']})" for s in segs)
+                xbmc.log(
+                    f"[plugin.video.stremiobridge] Skip segments loaded ({imdb_id} S{int(season):02d}E{int(episode):02d}): {desc}",
+                    xbmc.LOGINFO,
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _play_next_episode_now(self, next_ep):
+        if not next_ep:
+            return
+        try:
+            watch_history.queue_next_episode(self.data_dir, next_ep)
+        except Exception:
+            pass
+        ep_code = f"{int(next_ep['season'])}x{int(next_ep['episode']):02d}"
+        show_name = next_ep.get("show_title") or ""
+        ep_title = next_ep.get("title") or ep_code
+        qs = urlencode({
+            k: v for k, v in (
+                ("action", "play"),
+                ("type", "series"),
+                ("imdb", next_ep["imdb"]),
+                ("season", next_ep["season"]),
+                ("episode", next_ep["episode"]),
+                ("title", ep_title),
+                ("showname", show_name),
+                ("year", next_ep.get("year") or ""),
+                ("poster", next_ep.get("poster") or ""),
+                ("fanart", next_ep.get("fanart") or ""),
+                ("base_url", next_ep.get("base_url") or ""),
+            )
+            if v not in (None, "")
+        })
+        xbmc.executebuiltin(f"PlayMedia(plugin://plugin.video.stremiobridge/?{qs})")
+
+    def _poll_skip_segments(self):
+        with self._skip_lock:
+            segs = list(self._skip_segments)
+            handled = set(self._handled_skip_kinds)
+            ov = self._skip_overlay
+            ov_start = self._skip_overlay_start
+            ov_end = self._skip_overlay_end
+            next_ep = self._next_ep_cache
+
+        if not segs:
+            if ov is not None:
+                self._close_skip_overlay()
+            return
+
+        cur = float(self.last_time or 0.0)
+        try:
+            in_fullscreen = xbmc.getCondVisibility("Window.IsActive(fullscreenvideo)")
+            osd_open = xbmc.getCondVisibility("Window.IsVisible(videoosd) | Window.IsVisible(DialogSeekBar.xml)")
+        except Exception:
+            in_fullscreen = True
+            osd_open = False
+
+        if ov is not None:
+            if (not ov.is_open) or (not in_fullscreen) or osd_open or cur < (ov_start - 2.0) or cur >= (ov_end - 1.0):
+                self._close_skip_overlay()
+            return
+
+        mode, recap_on, credits_on, safety_secs = self._get_skip_settings()
+        if mode == "off" or not in_fullscreen or osd_open:
+            return
+
+        for seg in segs:
+            kind = seg["kind"]
+            if kind in handled:
+                continue
+            if kind == "recap" and not recap_on:
+                continue
+            if kind == "outro" and (not credits_on or not next_ep):
+                continue
+
+            start = float(seg["start"])
+            end = float(seg["end"])
+            if not (start <= cur < end - 1.5):
+                continue
+
+            if mode == "auto" and kind in ("intro", "recap"):
+                target = max(start, end - safety_secs)
+                with self._skip_lock:
+                    self._handled_skip_kinds.add(kind)
+                try:
+                    self.seekTime(target)
+                    msg = "Abertura pulada" if kind == "intro" else "Resumo pulado"
+                    xbmcgui.Dialog().notification("Stremio Bridge", msg, xbmcgui.NOTIFICATION_INFO, 2500)
+                except Exception as exc:
+                    xbmc.log(f"[plugin.video.stremiobridge] Auto skip error: {exc}", xbmc.LOGWARNING)
+                return
+
+            # Button mode (also used for outro -> Next Episode)
+            try:
+                addon_path = xbmcaddon.Addon().getAddonInfo("path") or ""
+            except Exception:
+                addon_path = ""
+
+            def _make_callbacks(seg_kind, seg_start, seg_end, ep_obj):
+                def _on_skip(_k):
+                    with self._skip_lock:
+                        self._handled_skip_kinds.add(seg_kind)
+                        self._skip_overlay = None
+                    if seg_kind == "outro" and ep_obj:
+                        self._play_next_episode_now(ep_obj)
+                    else:
+                        target = max(seg_start, seg_end - safety_secs)
+                        try:
+                            self.seekTime(target)
+                            toast = "Pulando abertura..." if seg_kind == "intro" else "Pulando resumo..."
+                            xbmcgui.Dialog().notification("Stremio Bridge", toast, xbmcgui.NOTIFICATION_INFO, 2000)
+                        except Exception:
+                            pass
+
+                def _on_dismiss(_k):
+                    with self._skip_lock:
+                        self._handled_skip_kinds.add(seg_kind)
+                        self._skip_overlay = None
+
+                return _on_skip, _on_dismiss
+
+            on_skip, on_dismiss = _make_callbacks(kind, start, end, next_ep)
+            label = skip_overlay.label_for_segment(kind)
+            if kind == "outro" and next_ep:
+                label = f"Próximo ({int(next_ep['season'])}x{int(next_ep['episode']):02d})  »"
+
+            handle = skip_overlay.SkipOverlayHandle(
+                kind=kind,
+                addon_path=addon_path,
+                label=label,
+                on_skip=on_skip,
+                on_dismiss=on_dismiss,
+            )
+            if handle.show_async():
+                with self._skip_lock:
+                    self._skip_overlay = handle
+                    self._skip_overlay_start = start
+                    self._skip_overlay_end = end
+            return
 
     def _poll_trailer_request(self):
         """Consume Nimbus's async trailer trigger without blocking Kodi's UI thread."""
@@ -281,15 +514,20 @@ class _PlaybackTracker(xbmc.Player):
         self._ensure_fullscreen_video()
         self._enrich_from_player()
         resume_target = int(self.active_item.get("resume_time") or 0)
+        tot = 0.0
+        try:
+            tot = float(self.getTotalTime() or 0.0)
+        except Exception:
+            tot = 0.0
         if resume_target > 10 and not self.resumed:
             try:
                 cur = self.getTime()
-                tot = self.getTotalTime()
                 if tot > resume_target + 15 and cur < 10:
                     self.seekTime(float(resume_target))
                 self.resumed = True
             except Exception:
                 pass
+        self._start_skip_lookup(self.active_item, total_time=tot)
 
     def poll(self):
         is_loading = self._poll_loading_overlay()
@@ -306,7 +544,10 @@ class _PlaybackTracker(xbmc.Player):
             self.last_total = self.getTotalTime()
         except Exception:
             return is_loading, True
+        if self.active_item and self._skip_started_key != str(self.active_item.get("key") or ""):
+            self._start_skip_lookup(self.active_item, total_time=self.last_total)
         self._enrich_from_player()
+        self._poll_skip_segments()
         now = time.time()
         if now - self.last_save >= 5.0 and self.last_total > 0:
             watch_history.update_progress(self.data_dir, self.active_item, self.last_time, self.last_total)
@@ -468,6 +709,7 @@ class _PlaybackTracker(xbmc.Player):
             xbmc.executebuiltin(f"PlayMedia(plugin://plugin.video.stremiobridge/?{qs})")
 
     def _flush_stop(self, ended=False, errored=False):
+        self._reset_skip_state()
         self._clear_loading_overlay()
         if not self.active_item:
             # Catch demuxer/open failures that fire onPlayBackError BEFORE onAVStarted attached pending_playback

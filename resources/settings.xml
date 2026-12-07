@@ -210,7 +210,43 @@
                     <control type="toggle"/>
                 </setting>
             </group>
-            <group id="3" label="Rede">
+            <group id="3" label="Pular Abertura e Créditos">
+                <setting id="skip_intro_mode" type="string" label="Modo de pulo de abertura" help="Exibe botão flutuante 'Pular Abertura', pula automaticamente ou desativa a detecção.">
+                    <level>0</level>
+                    <default>button</default>
+                    <constraints>
+                        <options>
+                            <option label="Mostrar botão na tela (Recomendado)">button</option>
+                            <option label="Pular abertura automaticamente">auto</option>
+                            <option label="Desativado">off</option>
+                        </options>
+                    </constraints>
+                    <control type="spinner" format="string"/>
+                </setting>
+                <setting id="skip_recap_enabled" type="boolean" label="Detectar e pular resumo (Anteriormente)" help="Exibe o botão ou pula automaticamente segmentos de resumo no início de episódios.">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="skip_credits_next_ep" type="boolean" label="Botão 'Próximo Episódio' ao iniciar os créditos" help="Exibe o botão flutuante para ir direto ao próximo episódio quando os créditos começam.">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="skip_intro_safety_ms" type="integer" label="Margem de segurança antes do fim da abertura (ms)" help="Pula alguns milissegundos antes do fim exato da abertura para evitar cortar a primeira fala.">
+                    <level>0</level>
+                    <default>500</default>
+                    <constraints>
+                        <minimum>0</minimum>
+                        <step>250</step>
+                        <maximum>2000</maximum>
+                    </constraints>
+                    <control type="slider" format="integer">
+                        <popup>false</popup>
+                    </control>
+                </setting>
+            </group>
+            <group id="4" label="Rede">
                 <setting id="request_timeout" type="integer" label="Timeout por addon (segundos)" help="Tempo máximo de espera por resposta de cada addon Stremio.">
                     <level>0</level>
                     <default>10</default>

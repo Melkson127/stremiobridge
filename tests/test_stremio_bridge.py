@@ -16,7 +16,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from resources.lib import setup_wizard, stream_picker, stremio, trailer_resolver, watch_history
+from resources.lib import intro_skipper, setup_wizard, skip_overlay, stream_picker, stremio, trailer_resolver, watch_history
 
 
 class _MockStremioHandler(http.server.BaseHTTPRequestHandler):
@@ -1112,6 +1112,72 @@ class RouterStubTests(unittest.TestCase):
         self.assertEqual(saved_pending["source_url"], "https://bestcine.test/r/server2")
         self.assertEqual(saved_pending["retry_count"], 1)
         self.assertIn("https://bestcine.test/r/server1", saved_pending["exclude_urls"])
+
+    def test_intro_skipper_apis_chapters_validation_cache_and_xml(self):
+        import xml.etree.ElementTree as ET
+
+        # 1. Parse IntroDB (dict format) & TheIntroDB v4 (list format + null credits end_ms)
+        idb = intro_skipper.parse_introdb_response({
+            "intro": None,
+            "recap": {"start_sec": 0, "end_sec": 35, "confidence": 0.9},
+            "outro": {"start_sec": 3631.5, "end_sec": 3699.5, "confidence": 1.0},
+        })
+        tidb = intro_skipper.parse_theintrodb_response({
+            "intro": [{"start_ms": 446150, "end_ms": 545184}],
+            "credits": [{"start_ms": 3630331, "end_ms": None}],
+        })
+        merged = intro_skipper.merge_and_validate_segments([idb, tidb], total_time=3700.0, min_confidence=0.5)
+        by_kind = {s["kind"]: s for s in merged}
+        self.assertEqual(set(by_kind.keys()), {"recap", "intro", "outro"})
+        self.assertEqual(by_kind["recap"]["source"], "introdb")
+        self.assertEqual(by_kind["intro"]["source"], "theintrodb")
+        self.assertAlmostEqual(by_kind["intro"]["start"], 446.15, places=1)
+        self.assertAlmostEqual(by_kind["intro"]["end"], 545.18, places=1)
+        self.assertEqual(by_kind["outro"]["source"], "introdb")
+
+        # 2. Embedded chapter detection takes priority over online APIs
+        ch_segs = intro_skipper.detect_chapter_segments(
+            [
+                {"name": "Abertura", "start": 10.0, "end": 95.0},
+                {"name": "Episódio", "start": 95.0, "end": 2500.0},
+                {"name": "Créditos", "start": 2500.0, "end": 2600.0},
+            ],
+            total_time=2600.0,
+        )
+        prioritized = intro_skipper.merge_and_validate_segments([ch_segs, tidb], total_time=2600.0)
+        p_by_kind = {s["kind"]: s for s in prioritized}
+        self.assertEqual(p_by_kind["intro"]["source"], "chapters")
+        self.assertEqual(p_by_kind["intro"]["start"], 10.0)
+        self.assertEqual(p_by_kind["outro"]["source"], "chapters")
+
+        # 3. Safety validation rejects low confidence, too-short, too-long, or past-end intros
+        bad = [
+            {"kind": "intro", "start": 0.0, "end": 2.0, "confidence": 1.0, "source": "x"},
+            {"kind": "intro", "start": 0.0, "end": 400.0, "confidence": 1.0, "source": "x"},
+            {"kind": "intro", "start": 10.0, "end": 80.0, "confidence": 0.2, "source": "x"},
+            {"kind": "intro", "start": 50.0, "end": 118.0, "confidence": 0.9, "source": "x"},
+        ]
+        self.assertEqual(intro_skipper.merge_and_validate_segments([bad], total_time=120.0, min_confidence=0.5), [])
+
+        # 4. Persistent cache hit avoids network calls
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(intro_skipper, "fetch_introdb", return_value=idb) as m_idb:
+                with patch.object(intro_skipper, "fetch_theintrodb", return_value=tidb) as m_tidb:
+                    first = intro_skipper.get_segments(tmp, "tt0944947", 1, 1, total_time=3700.0)
+                    second = intro_skipper.get_segments(tmp, "tt0944947", 1, 1, total_time=3700.0)
+            self.assertEqual(len(first), 3)
+            self.assertEqual(first, second)
+            self.assertEqual(m_idb.call_count, 1)
+            self.assertEqual(m_tidb.call_count, 1)
+
+        # 5. SkipOverlay.xml is valid XML with expected button control id=100
+        xml_file = os.path.join(ROOT_DIR, "resources", "skins", "Default", "1080i", "SkipOverlay.xml")
+        self.assertTrue(os.path.isfile(xml_file))
+        root = ET.parse(xml_file).getroot()
+        self.assertEqual(root.tag, "window")
+        ids = {el.attrib.get("id") for el in root.findall(".//control") if "id" in el.attrib}
+        self.assertTrue({"100", "101"}.issubset(ids))
+        self.assertIn("Abertura", skip_overlay.label_for_segment("intro"))
 
 
 if __name__ == "__main__":

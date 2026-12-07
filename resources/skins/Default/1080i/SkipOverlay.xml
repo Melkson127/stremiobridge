@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<window>
+    <defaultcontrol always="true">100</defaultcontrol>
+    <animation type="WindowOpen" reversible="false">
+        <effect type="fade" start="0" end="100" time="180"/>
+        <effect type="slide" start="40,0" end="0,0" time="180" tween="cubic" easing="out"/>
+    </animation>
+    <animation type="WindowClose" reversible="false">
+        <effect type="fade" start="100" end="0" time="140"/>
+        <effect type="slide" start="0,0" end="30,0" time="140"/>
+    </animation>
+    <coordinates>
+        <system>1</system>
+        <left>0</left>
+        <top>0</top>
+    </coordinates>
+    <controls>
+        <control type="group">
+            <left>1490</left>
+            <top>820</top>
+            <width>380</width>
+            <height>106</height>
+
+            <!-- Subtle cyan outer glow -->
+            <control type="image">
+                <left>-2</left>
+                <top>-2</top>
+                <width>384</width>
+                <height>72</height>
+                <texture border="20" colordiffuse="994FC3F7">pill.png</texture>
+            </control>
+
+            <!-- Main Skip Action Pill Button -->
+            <control type="button" id="100">
+                <left>0</left>
+                <top>0</top>
+                <width>380</width>
+                <height>68</height>
+                <font>font13</font>
+                <align>center</align>
+                <aligny>center</aligny>
+                <textcolor>FFFFFFFF</textcolor>
+                <focusedcolor>FF0B111A</focusedcolor>
+                <texturefocus border="20" colordiffuse="FF4FC3F7">pill.png</texturefocus>
+                <texturenofocus border="20" colordiffuse="E6111620">pill.png</texturenofocus>
+                <label>[B]$INFO[Window.Property(skip.label)][/B]</label>
+            </control>
+
+            <!-- Subtle hint pill underneath -->
+            <control type="image">
+                <left>40</left>
+                <top>76</top>
+                <width>300</width>
+                <height>28</height>
+                <texture border="12" colordiffuse="B3080C14">pill.png</texture>
+            </control>
+            <control type="label" id="101">
+                <left>40</left>
+                <top>76</top>
+                <width>300</width>
+                <height>28</height>
+                <font>font10</font>
+                <align>center</align>
+                <aligny>center</aligny>
+                <textcolor>FFB0BEC5</textcolor>
+                <label>$INFO[Window.Property(skip.hint)]</label>
+            </control>
+        </control>
+    </controls>
+</window>
