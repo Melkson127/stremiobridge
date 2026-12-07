@@ -16,7 +16,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from resources.lib import setup_wizard, stremio, watch_history
+from resources.lib import setup_wizard, stremio, trailer_resolver, watch_history
 
 
 class _MockStremioHandler(http.server.BaseHTTPRequestHandler):
@@ -213,6 +213,23 @@ class StremioClientTests(unittest.TestCase):
         self.assertEqual(stremio.parse_runtime_seconds(item["runtime"]), 169 * 60)
         self.assertIn("tt0816692", saved)
 
+    def test_filter_preferred_streams_by_addon_quality_and_language(self):
+        sample = [
+            {"addon": "FenixFlix", "quality_key": "4k", "audio_key": "dublado", "url": "https://s/4k-dub.mp4"},
+            {"addon": "FenixFlix", "quality_key": "1080p", "audio_key": "dublado", "url": "https://s/1080-dub-1.mp4"},
+            {"addon": "FenixFlix", "quality_key": "1080p", "audio_key": "dual", "url": "https://s/1080-dual.mp4"},
+            {"addon": "FenixFlix", "quality_key": "1080p", "audio_key": "legendado", "url": "https://s/1080-leg.mp4"},
+            {"addon": "OutroAddon", "quality_key": "1080p", "audio_key": "dublado", "url": "https://s/other-1080.mp4"},
+        ]
+        res = stremio.filter_preferred_streams(sample, "FenixFlix", "1080p", "dublado")
+        self.assertEqual([s["url"] for s in res], ["https://s/1080-dub-1.mp4", "https://s/1080-dual.mp4"])
+
+        res_leg = stremio.filter_preferred_streams(sample, "FenixFlix", "1080p", "legendado")
+        self.assertEqual([s["url"] for s in res_leg], ["https://s/1080-leg.mp4"])
+
+        res_none = stremio.filter_preferred_streams(sample, "FenixFlix", "4k", "legendado")
+        self.assertEqual(res_none, [])
+
 
 class SetupWizardTests(unittest.TestCase):
     def test_ensure_nimbus_youtube_and_configure_files(self):
@@ -322,10 +339,12 @@ class SetupWizardTests(unittest.TestCase):
             ):
                 self.assertTrue(os.path.isfile(os.path.join(addons_dir, "skin.nimbus", "xml", fname)))
 
-            # Verify Timers.xml got guarded against empty trailers
+            # Verify Timers.xml got upgraded for TV series (no IMDBNumber blocker) + async SetProperty dispatch
             with open(timers_path, "r", encoding="utf-8") as fh:
                 patched_timers = fh.read()
             self.assertIn("!String.IsEmpty(ListItem.Trailer) + !Player.HasMedia", patched_timers)
+            self.assertIn("SetProperty(stremiobridge.trailer_req,$INFO[ListItem.Trailer],Home)", patched_timers)
+            self.assertNotIn("ListItem.IMDBNumber", patched_timers)
 
             # Verify unified Home widget XML includes dynamic FenixFlix catalogs (and skipped search-only)
             with open(os.path.join(addons_dir, "skin.nimbus", "xml", "script-nimbus-widget_movies.xml"), "r", encoding="utf-8") as fh:
@@ -347,7 +366,7 @@ class SetupWizardTests(unittest.TestCase):
             self.assertIn('<setting id="menucustom2label" type="string">Continuar Assistindo</setting>', nimbus_xml)
             self.assertIn('<setting id="trailersetting" type="string">2</setting>', nimbus_xml)
             self.assertIn('<setting id="trailersource" type="string">0</setting>', nimbus_xml)
-            self.assertIn('<setting id="trailerdelaysecs" type="string">3</setting>', nimbus_xml)
+            self.assertIn('<setting id="trailerdelaysecs" type="string">2</setting>', nimbus_xml)
 
             cpath_db = os.path.join(userdata_dir, "addon_data", "script.nimbus.helper", "cpath_cache.db")
             self.assertTrue(os.path.isfile(cpath_db))
@@ -365,6 +384,55 @@ class SetupWizardTests(unittest.TestCase):
 
 
 class WatchHistoryTests(unittest.TestCase):
+    def test_trailer_resolver_id_audio_priority_and_mpd(self):
+        self.assertEqual(
+            trailer_resolver.extract_youtube_id("plugin://plugin.video.youtube/play/?video_id=YY4__ZDJCnA"),
+            "YY4__ZDJCnA",
+        )
+        self.assertEqual(
+            trailer_resolver.extract_youtube_id("https://youtu.be/LY19rHKAaAg"),
+            "LY19rHKAaAg",
+        )
+        v_fmt = {
+            "itag": 136,
+            "url": "https://cdn.example/video?a=1&b=2",
+            "mimeType": 'video/mp4; codecs="avc1.4D401F"',
+            "width": 1280,
+            "height": 720,
+            "fps": 24,
+            "bitrate": 1200000,
+            "initRange": {"start": "0", "end": "738"},
+            "indexRange": {"start": "739", "end": "1118"},
+        }
+        # Prefer default/pt track over random German auto-dub
+        a_de = {
+            "itag": 140,
+            "url": "https://cdn.example/audio-de",
+            "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+            "bitrate": 128000,
+            "initRange": {"start": "0", "end": "722"},
+            "indexRange": {"start": "723", "end": "958"},
+            "audioTrack": {"id": "de-DE.10", "audioIsDefault": False, "isAutoDubbed": True},
+        }
+        a_orig = {
+            "itag": 140,
+            "url": "https://cdn.example/audio-orig",
+            "mimeType": 'audio/mp4; codecs="mp4a.40.2"',
+            "bitrate": 128000,
+            "initRange": {"start": "0", "end": "722"},
+            "indexRange": {"start": "723", "end": "958"},
+            "audioTrack": {"id": "en-US.4", "audioIsDefault": True, "isAutoDubbed": False},
+        }
+        picked_audio = trailer_resolver._pick_audio_format([a_de, a_orig])
+        self.assertEqual(picked_audio["url"], "https://cdn.example/audio-orig")
+
+        mpd = trailer_resolver.build_dash_mpd(v_fmt, picked_audio, 150)
+        self.assertIn('mediaPresentationDuration="PT150S"', mpd)
+        self.assertIn('codecs="avc1.4D401F"', mpd)
+        self.assertIn('codecs="mp4a.40.2"', mpd)
+        self.assertIn("https://cdn.example/video?a=1&amp;b=2", mpd)
+        self.assertIn('indexRange="739-1118"', mpd)
+
     def test_continue_watching_lifecycle_and_manifest_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = watch_history.set_pending_playback(
@@ -657,6 +725,110 @@ class RouterStubTests(unittest.TestCase):
         self.assertEqual(resolved["mime_type"], "video/mp4")
         self.assertFalse(resolved["content_lookup"])
         self.assertEqual(resolved["subtitles"], ["https://subs.example/ptbr.srt"])
+
+    def test_auto_select_retries_same_criteria_then_falls_back_to_list(self):
+        fake_modules, resolved, _, selected_calls, notifications, _, settings_store = self._build_fake_kodi_modules()
+        settings_store["auto_play_first"] = "true"
+        settings_store["preferred_addon"] = "FenixFlix"
+        settings_store["preferred_quality"] = "1080p"
+        settings_store["preferred_language"] = "dublado"
+
+        sample_streams = [
+            {
+                "addon": "FenixFlix",
+                "logo": "",
+                "label": "[FenixFlix 4K] Dublado Zeus",
+                "display_label": "4K • Dublado • Zeus",
+                "display_label2": "FenixFlix",
+                "quality_key": "4k",
+                "audio_key": "dublado",
+                "url": "https://cdn/4k-ok.mp4",
+            },
+            {
+                "addon": "FenixFlix",
+                "logo": "",
+                "label": "[FenixFlix 1080p] Dublado S1",
+                "display_label": "1080p • Dublado • S1",
+                "display_label2": "FenixFlix",
+                "quality_key": "1080p",
+                "audio_key": "dublado",
+                "url": "https://cdn/1080-fail-1.mp4",
+            },
+            {
+                "addon": "FenixFlix",
+                "logo": "",
+                "label": "[FenixFlix 1080p] Dublado S2",
+                "display_label": "1080p • Dublado • S2",
+                "display_label2": "FenixFlix",
+                "quality_key": "1080p",
+                "audio_key": "dublado",
+                "url": "https://cdn/1080-ok-2.mp4",
+            },
+        ]
+
+        # Scenario 1: First matching 1080p Dublado fails -> automatically tries second 1080p Dublado -> succeeds without dialog!
+        probed_urls = []
+
+        def fake_probe_retry(url, timeout=8):
+            probed_urls.append(url)
+            if "fail" in url:
+                return {"ok": False, "final_url": url, "content_type": "text/html", "status": 200, "error": "HTML"}
+            return {"ok": True, "final_url": url, "content_type": "video/mp4", "status": 206, "error": ""}
+
+        with patch.dict(sys.modules, fake_modules):
+            with patch.object(sys, "argv", ["plugin://plugin.video.stremiobridge/", "7", "?action=play&type=movie&imdb=tt1234567&title=Matrix"]):
+                if "default" in sys.modules:
+                    del sys.modules["default"]
+                import default as router_mod
+
+                with patch.object(
+                    stremio,
+                    "fetch_manifest",
+                    return_value={"_base_url": "https://addon.example", "name": "FenixFlix", "resources": ["stream"], "types": ["movie"]},
+                ), patch.object(stremio, "gather_streams", return_value=sample_streams), patch.object(
+                    stremio, "gather_subtitles", return_value=[]
+                ), patch.object(stremio, "probe_stream_url", side_effect=fake_probe_retry):
+                    router_mod.main()
+
+        self.assertEqual(probed_urls, ["https://cdn/1080-fail-1.mp4", "https://cdn/1080-ok-2.mp4"])
+        self.assertEqual(len(selected_calls), 0)
+        self.assertTrue(resolved["ok"])
+        self.assertEqual(resolved["path"], "https://cdn/1080-ok-2.mp4")
+
+        # Scenario 2: ALL matching 1080p Dublado fail -> falls back to full list (with failed marked [OFFLINE]) and plays selected 4K!
+        resolved.clear()
+        selected_calls.clear()
+        notifications.clear()
+        probed_urls.clear()
+
+        def fake_probe_all_1080_fail(url, timeout=8):
+            probed_urls.append(url)
+            if "1080" in url:
+                return {"ok": False, "final_url": url, "content_type": "", "status": 502, "error": "HTTP 502"}
+            return {"ok": True, "final_url": url, "content_type": "video/mp4", "status": 206, "error": ""}
+
+        with patch.dict(sys.modules, fake_modules):
+            with patch.object(sys, "argv", ["plugin://plugin.video.stremiobridge/", "7", "?action=play&type=movie&imdb=tt1234567&title=Matrix"]):
+                if "default" in sys.modules:
+                    del sys.modules["default"]
+                import default as router_mod
+
+                with patch.object(
+                    stremio,
+                    "fetch_manifest",
+                    return_value={"_base_url": "https://addon.example", "name": "FenixFlix", "resources": ["stream"], "types": ["movie"]},
+                ), patch.object(stremio, "gather_streams", return_value=sample_streams), patch.object(
+                    stremio, "gather_subtitles", return_value=[]
+                ), patch.object(stremio, "probe_stream_url", side_effect=fake_probe_all_1080_fail):
+                    router_mod.main()
+
+        # Probed both 1080p candidates, then opened picker (index 0 = 4K ok), and resolved 4K
+        self.assertEqual(probed_urls, ["https://cdn/1080-fail-1.mp4", "https://cdn/1080-ok-2.mp4", "https://cdn/4k-ok.mp4"])
+        self.assertEqual(len(selected_calls), 1)
+        self.assertIn("[OFFLINE]", selected_calls[0]["items"][1].label)
+        self.assertIn("[OFFLINE]", selected_calls[0]["items"][2].label)
+        self.assertTrue(resolved["ok"])
+        self.assertEqual(resolved["path"], "https://cdn/4k-ok.mp4")
 
 
 if __name__ == "__main__":

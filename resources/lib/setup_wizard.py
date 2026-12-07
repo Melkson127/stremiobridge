@@ -30,7 +30,7 @@ IVARBRANDT_PACKAGES = {
 YOUTUBE_FALLBACK_URL = f"{KODI_OMEGA_REPO_BASE}/plugin.video.youtube/plugin.video.youtube-7.4.4.zip"
 INPUTSTREAM_ADAPTIVE_VERSION_FALLBACK = "21.5.25"
 
-DEFAULT_TRAILER_DELAY_SECS = 3
+DEFAULT_TRAILER_DELAY_SECS = 2
 MAX_ADDON_HOME_WIDGETS = 5
 
 TMDB_PLAYER_JSON = {
@@ -387,7 +387,11 @@ def _build_nimbus_xml_files(cpaths=None):
 
 
 def patch_nimbus_trailer_timer(addons_dir):
-    """Guard Nimbus's autoplay_trailer_timer so empty trailers or active dialogs never trigger 'error opening []'."""
+    """Patch Nimbus's autoplay_trailer_timer so:
+    1. TV series from TMDb Helper (which lack ListItem.IMDBNumber) ALSO play trailers.
+    2. Empty trailers or active dialogs/players never trigger 'error opening []'.
+    3. Trailer playback dispatches asynchronously via service.py (SetProperty) so UI navigation never freezes.
+    """
     timers_path = os.path.join(addons_dir, "skin.nimbus", "xml", "Timers.xml")
     if not os.path.isfile(timers_path):
         return False
@@ -395,23 +399,32 @@ def patch_nimbus_trailer_timer(addons_dir):
     with open(timers_path, "r", encoding="utf-8", errors="replace") as fh:
         xml_text = fh.read()
 
-    guard = (
-        "!String.IsEmpty(ListItem.Trailer) + !Player.HasMedia + "
+    new_block = (
+        "    <timer>\n"
+        "        <name>autoplay_trailer_timer</name>\n"
+        "        <description>Timer to autoplay trailers (async non-blocking via Stremio Bridge)</description>\n"
+        "        <start reset=\"true\">Control.HasFocus($PARAM[list_id])</start>\n"
+        "        <stop>Integer.IsGreaterOrEqual(Skin.TimerElapsedSecs(autoplay_trailer_timer),Skin.Numeric(TrailerDelaySecs))</stop>\n"
+        "        <onstop condition=\"!String.IsEmpty(ListItem.Trailer) + !Player.HasMedia + "
         "!Window.IsVisible(DialogSelect.xml) + !Window.IsVisible(DialogConfirm.xml) + "
+        "[ControlGroup(2000).HasFocus | Control.HasFocus(50) | Control.HasFocus(51) | "
+        "Control.HasFocus(54) | Control.HasFocus(55) | Control.HasFocus(56)]\">"
+        "SetProperty(stremiobridge.trailer_req,$INFO[ListItem.Trailer],Home)</onstop>\n"
+        "    </timer>"
     )
-    if guard in xml_text:
-        return True
 
-    target_prefix = '!String.IsEmpty(ListItem.IMDBNumber) + String.StartsWith(ListItem.IMDBNumber,tt)'
-    if target_prefix not in xml_text:
+    timer_re = re.compile(
+        r"\s*<timer>\s*<name>autoplay_trailer_timer</name>.*?</timer>",
+        re.DOTALL,
+    )
+    if not timer_re.search(xml_text):
         return False
 
-    patched = xml_text.replace(target_prefix, guard + target_prefix)
+    patched = timer_re.sub("\n" + new_block, xml_text, count=1)
     if patched != xml_text:
         with open(timers_path, "w", encoding="utf-8") as fh:
             fh.write(patched)
-        return True
-    return False
+    return True
 
 
 def _build_ssl_context():
@@ -559,7 +572,8 @@ def configure_youtube(userdata_dir):
     xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.stream.select", "1")
     xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.quality.selection", "3")
     xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.stream.features", "avc1,mp4a,filter")
-    xml_text = _upsert_xml_setting(xml_text, "youtube.http.stream_redirect", "false")
+    xml_text = _upsert_xml_setting(xml_text, "youtube.http.stream_redirect", "true")
+    xml_text = _upsert_xml_setting(xml_text, "kodion.debug.log.level", "4")
 
     with open(settings_path, "w", encoding="utf-8") as fh:
         fh.write(xml_text)

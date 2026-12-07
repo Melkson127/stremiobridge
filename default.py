@@ -647,13 +647,61 @@ def action_addon_options(params):
             xbmc.executebuiltin("Container.Refresh")
 
 
+_QUALITY_OPTIONS = [
+    ("any", "Qualquer (melhor disponível)", "Seleciona automaticamente a maior qualidade disponível"),
+    ("4k", "4K (2160p)", "Prioriza fontes Ultra HD / 4K"),
+    ("1080p", "1080p (Full HD)", "Alta qualidade com ótima fluidez e compatibilidade"),
+    ("720p", "720p (HD)", "Carregamento mais rápido em conexões modestas"),
+    ("sd", "SD (480p)", "Fontes mais leves / SD"),
+]
+
+_LANGUAGE_OPTIONS = [
+    ("any", "Qualquer idioma", "Aceita qualquer idioma disponível"),
+    ("dublado", "Dublado (PT-BR)", "Prioriza áudio em Português (Dublado ou Dual Áudio)"),
+    ("dual", "Dual Áudio", "Apenas fontes com Dual Áudio / Multi"),
+    ("legendado", "Legendado", "Apenas fontes legendadas"),
+    ("original", "Original / Inglês", "Áudio original / Inglês (ou Dual Áudio)"),
+]
+
+
+def _get_auto_select_prefs():
+    auto_enabled = ADDON.getSetting("auto_play_first") == "true"
+    pref_addon = (ADDON.getSetting("preferred_addon") or "").strip()
+    pref_quality = (ADDON.getSetting("preferred_quality") or "any").strip().lower() or "any"
+    pref_lang = (ADDON.getSetting("preferred_language") or "any").strip().lower() or "any"
+    return auto_enabled, pref_addon, pref_quality, pref_lang
+
+
+def _option_label(options, key, default_label):
+    for k, lbl, _ in options:
+        if k == key:
+            return lbl
+    return default_label
+
+
+def _format_auto_select_criteria(pref_addon, pref_quality, pref_lang):
+    parts = []
+    if pref_addon:
+        parts.append(pref_addon)
+    if pref_quality and pref_quality != "any":
+        parts.append(_option_label(_QUALITY_OPTIONS, pref_quality, pref_quality.upper()))
+    if pref_lang and pref_lang != "any":
+        parts.append(_option_label(_LANGUAGE_OPTIONS, pref_lang, pref_lang))
+    return " • ".join(parts) if parts else "Melhor fonte disponível"
+
+
 def action_config_menu():
-    """Clean visual configuration menu for addons, fast trailers, playback, and auto-setup."""
+    """Clean visual configuration menu for addons, fast trailers, auto-selection, and auto-setup."""
     xbmcplugin.setContent(HANDLE, "videos")
 
     addon_count = len(_get_configured_urls())
-    trailer_delay = _safe_int(ADDON.getSetting("trailer_delay_secs"), 3) or 3
-    auto_play = ADDON.getSetting("auto_play_first") == "true"
+    trailer_delay = _safe_int(ADDON.getSetting("trailer_delay_secs"), 2) or 2
+    auto_enabled, pref_addon, pref_quality, pref_lang = _get_auto_select_prefs()
+    if auto_enabled:
+        criteria = _format_auto_select_criteria(pref_addon, pref_quality, pref_lang)
+        auto_summary = f"Automática ({criteria})"
+    else:
+        auto_summary = "Manual (lista detalhada)"
 
     entries = [
         (
@@ -664,6 +712,13 @@ def action_config_menu():
             True,
         ),
         (
+            f"[B]Seleção Automática de Fontes[/B]  [COLOR FF81C784]• {auto_summary}[/COLOR]",
+            "Configure escolha automática por addon, qualidade e idioma. Se a 1ª fonte falhar tenta a próxima com os mesmos filtros e, se todas falharem, abre a listagem.",
+            "DefaultVideoPlaylists.png",
+            _plugin_url(action="auto_select_menu"),
+            True,
+        ),
+        (
             f"[B]Velocidade dos Trailers na Home[/B]  [COLOR FF80CBC4]• Atual: {trailer_delay}s (720p H.264 Rápido)[/COLOR]",
             "Escolha o tempo de espera para iniciar trailers na Home e otimize o YouTube em 720p H.264/AAC (sem AV1/VP9/4K).",
             "DefaultMovies.png",
@@ -671,15 +726,8 @@ def action_config_menu():
             False,
         ),
         (
-            f"[B]Seleção de Fontes[/B]  [COLOR FF81C784]• {'Automática (1ª fonte)' if auto_play else 'Manual (lista detalhada)'}[/COLOR]",
-            "Alterna entre escolher manualmente a fonte (com qualidade, áudio e logo) ou reproduzir automaticamente a melhor fonte.",
-            "DefaultVideoPlaylists.png",
-            _plugin_url(action="toggle_autoplay"),
-            False,
-        ),
-        (
             "[B]Executar Autoconfiguração Completa[/B]  [COLOR grey]• Nimbus + Listas + Continuar + Trailers[/COLOR]",
-            "Reaplica skin Nimbus, todas as listas de Filmes e Séries, aba Continuar Assistindo, TMDb Helper em PT-BR e YouTube otimizado.",
+            "Reaplica skin Nimbus, aba Home unificada com listas dos addons, Continuar Assistindo, TMDb Helper em PT-BR e YouTube otimizado.",
             "DefaultAddonProgram.png",
             _plugin_url(action="run_setup"),
             False,
@@ -702,14 +750,164 @@ def action_config_menu():
     xbmcplugin.endOfDirectory(HANDLE)
 
 
+def action_auto_select_menu():
+    """Visual configuration menu for automatic source selection by addon, quality, and language."""
+    xbmcplugin.setContent(HANDLE, "videos")
+    auto_enabled, pref_addon, pref_quality, pref_lang = _get_auto_select_prefs()
+
+    mode_badge = "[COLOR FF81C784]Ativado (Automático)[/COLOR]" if auto_enabled else "[COLOR grey]Desativado (Manual)[/COLOR]"
+    addon_label = pref_addon or "Qualquer addon"
+    quality_label = _option_label(_QUALITY_OPTIONS, pref_quality, "Qualquer (melhor disponível)")
+    lang_label = _option_label(_LANGUAGE_OPTIONS, pref_lang, "Qualquer idioma")
+
+    entries = [
+        (
+            f"[B]Modo de Reprodução[/B]  •  {mode_badge}",
+            "Quando ativado, tenta automaticamente todas as fontes que batem com Addon + Qualidade + Idioma abaixo. Se todas falharem, abre a listagem completa.",
+            "DefaultVideoPlaylists.png",
+            _plugin_url(action="toggle_autoplay"),
+        ),
+        (
+            f"[B]Addon Preferido[/B]  [COLOR FF4FC3F7]• {addon_label}[/COLOR]",
+            "Escolha qual addon Stremio deve ser priorizado na reprodução automática (ou 'Qualquer addon').",
+            "DefaultAddonVideo.png",
+            _plugin_url(action="pick_pref_addon"),
+        ),
+        (
+            f"[B]Qualidade Preferida[/B]  [COLOR FFFFD54F]• {quality_label}[/COLOR]",
+            "Escolha a resolução desejada (ex.: 1080p Full HD, 4K, 720p ou Qualquer).",
+            "DefaultMovies.png",
+            _plugin_url(action="pick_pref_quality"),
+        ),
+        (
+            f"[B]Idioma / Áudio Preferido[/B]  [COLOR FF80CBC4]• {lang_label}[/COLOR]",
+            "Escolha o áudio desejado (ex.: Dublado PT-BR, Dual Áudio, Legendado, Original ou Qualquer).",
+            "DefaultAddonSubtitles.png",
+            _plugin_url(action="pick_pref_language"),
+        ),
+        (
+            "[B][COLOR grey]Limpar Filtros (Voltar para Qualquer)[/COLOR][/B]",
+            "Remove as restrições de addon, qualidade e idioma.",
+            "DefaultIconInfo.png",
+            _plugin_url(action="reset_auto_prefs"),
+        ),
+    ]
+
+    for label, plot, icon, url in entries:
+        li = xbmcgui.ListItem(label)
+        _set_video_info(li, title=stremio.clean_display_text(label), plot=plot)
+        _apply_addon_art(li, fallback_icon=icon)
+        xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=False)
+
+    xbmcplugin.endOfDirectory(HANDLE)
+
+
+def action_pick_pref_addon():
+    """Visual picker for preferred Stremio addon (with addon logos)."""
+    addons = _load_addons(use_cache=True)
+    options = [("", "[B]Qualquer addon[/B]", "Usa fontes de todos os addons configurados", "DefaultAddonVideo.png")]
+    for a in addons:
+        manifest = a.get("manifest") or {}
+        name = stremio.clean_display_text(manifest.get("name") or a.get("base_url") or "")
+        logo = (manifest.get("logo") or "").strip() or "DefaultAddonVideo.png"
+        if name:
+            options.append((name, f"[B]{name}[/B]", a.get("url") or "", logo))
+
+    items = []
+    for _, l1, l2, icon in options:
+        try:
+            li = xbmcgui.ListItem(label=l1, label2=l2)
+        except TypeError:
+            li = xbmcgui.ListItem(l1)
+        _apply_addon_art(li, logo=icon, fallback_icon="DefaultAddonVideo.png")
+        items.append(li)
+
+    dlg = xbmcgui.Dialog()
+    try:
+        idx = dlg.select("Addon Preferido (Seleção Automática)", items, useDetails=True)
+    except TypeError:
+        idx = dlg.select("Addon Preferido (Seleção Automática)", [o[1] for o in options])
+    if idx < 0:
+        return
+
+    chosen_val = options[idx][0]
+    ADDON.setSetting("preferred_addon", chosen_val)
+    if chosen_val and ADDON.getSetting("auto_play_first") != "true":
+        ADDON.setSetting("auto_play_first", "true")
+    _notify("Seleção Automática", f"Addon preferido: {chosen_val or 'Qualquer addon'}")
+    xbmc.executebuiltin("Container.Refresh")
+
+
+def action_pick_pref_quality():
+    """Visual picker for preferred video quality."""
+    items = []
+    for _, l1, l2 in _QUALITY_OPTIONS:
+        try:
+            li = xbmcgui.ListItem(label=f"[B]{l1}[/B]", label2=l2)
+        except TypeError:
+            li = xbmcgui.ListItem(l1)
+        _apply_addon_art(li, fallback_icon="DefaultMovies.png")
+        items.append(li)
+
+    dlg = xbmcgui.Dialog()
+    try:
+        idx = dlg.select("Qualidade Preferida (Seleção Automática)", items, useDetails=True)
+    except TypeError:
+        idx = dlg.select("Qualidade Preferida (Seleção Automática)", [o[1] for o in _QUALITY_OPTIONS])
+    if idx < 0:
+        return
+
+    chosen_key, chosen_lbl, _ = _QUALITY_OPTIONS[idx]
+    ADDON.setSetting("preferred_quality", chosen_key)
+    if chosen_key != "any" and ADDON.getSetting("auto_play_first") != "true":
+        ADDON.setSetting("auto_play_first", "true")
+    _notify("Seleção Automática", f"Qualidade preferida: {chosen_lbl}")
+    xbmc.executebuiltin("Container.Refresh")
+
+
+def action_pick_pref_language():
+    """Visual picker for preferred audio/subtitle language."""
+    items = []
+    for _, l1, l2 in _LANGUAGE_OPTIONS:
+        try:
+            li = xbmcgui.ListItem(label=f"[B]{l1}[/B]", label2=l2)
+        except TypeError:
+            li = xbmcgui.ListItem(l1)
+        _apply_addon_art(li, fallback_icon="DefaultAddonSubtitles.png")
+        items.append(li)
+
+    dlg = xbmcgui.Dialog()
+    try:
+        idx = dlg.select("Idioma / Áudio Preferido (Seleção Automática)", items, useDetails=True)
+    except TypeError:
+        idx = dlg.select("Idioma / Áudio Preferido (Seleção Automática)", [o[1] for o in _LANGUAGE_OPTIONS])
+    if idx < 0:
+        return
+
+    chosen_key, chosen_lbl, _ = _LANGUAGE_OPTIONS[idx]
+    ADDON.setSetting("preferred_language", chosen_key)
+    if chosen_key != "any" and ADDON.getSetting("auto_play_first") != "true":
+        ADDON.setSetting("auto_play_first", "true")
+    _notify("Seleção Automática", f"Idioma preferido: {chosen_lbl}")
+    xbmc.executebuiltin("Container.Refresh")
+
+
+def action_reset_auto_prefs():
+    ADDON.setSetting("preferred_addon", "")
+    ADDON.setSetting("preferred_quality", "any")
+    ADDON.setSetting("preferred_language", "any")
+    _notify("Seleção Automática", "Filtros limpos (Qualquer addon, qualidade e idioma)")
+    xbmc.executebuiltin("Container.Refresh")
+
+
 def action_trailer_speed():
-    """Quick visual selector to configure fast & smooth Home trailers (delay + YouTube H.264 720p)."""
+    """Quick visual selector to configure fast & zero-freeze async Home trailers."""
     choices = [
-        ("3", "2", "[B][COLOR FF4FC3F7]Equilibrado (3 segundos - Recomendado)[/COLOR][/B]", "Evita travamentos ao rolar os menus • 720p H.264/AAC otimizado"),
-        ("2", "2", "[B]Rápido (2 segundos)[/B]", "Inicia após 2s em 720p H.264/AAC otimizado"),
-        ("4", "2", "[B]Suave (4 segundos)[/B]", "Máxima fluidez nos menus; inicia trailer apenas ao parar no título"),
+        ("2", "2", "[B][COLOR FF4FC3F7]Rápido e Fluido (2 segundos - Recomendado)[/COLOR][/B]", "Resolução assíncrona em ~0.3s sem travar a navegação • 720p H.264/AAC"),
+        ("1", "2", "[B]Instantâneo (1 segundo)[/B]", "Inicia após 1s em segundo plano sem travar os menus"),
+        ("3", "2", "[B]Equilibrado (3 segundos)[/B]", "Inicia apenas ao parar mais tempo no título"),
         ("1", "1", "[B]Apenas com 1 clique[/B]", "Não inicia automaticamente; menus 100% leves"),
-        ("1", "0", "[B][COLOR grey]Desativar trailers na Home[/COLOR][/B]", "Mantém os trailers desligados para máxima performance"),
+        ("1", "0", "[B][COLOR grey]Desativar trailers na Home[/COLOR][/B]", "Mantém os trailers desligados"),
     ]
     items = []
     for _, _, label1, label2 in choices:
@@ -980,7 +1178,12 @@ def _select_stream_dialog(streams, title=""):
 
 
 def _stop_nimbus_trailer():
-    """Clear Nimbus's TrailerPlaying flag and stop any background Home trailer before opening a movie."""
+    """Clear Nimbus's TrailerPlaying flag, cancel any pending async trailer, and stop background playback."""
+    try:
+        if hasattr(xbmcgui, "Window"):
+            xbmcgui.Window(10000).clearProperty("stremiobridge.trailer_req")
+    except Exception:
+        pass
     try:
         xbmc.executebuiltin("Skin.Reset(TrailerPlaying)")
     except Exception:
@@ -1009,11 +1212,13 @@ def _set_loading_overlay(title=""):
         pass
 
 
-def _probe_stream_with_progress(chosen, display_name, timeout=8):
+def _probe_stream_with_progress(chosen, display_name, timeout=8, attempt_label=""):
     """Pre-resolve redirects and check HTTP/media health inside a visible DialogProgress."""
+    heading = f"Conectando ({attempt_label})" if attempt_label else "Conectando ao servidor"
+    source_desc = stremio.clean_display_text(chosen.get("label") or chosen.get("addon") or "")
     pdiag = _create_progress_dialog(
-        "Conectando ao servidor",
-        f"Verificando fonte para {display_name}...",
+        heading,
+        f"Verificando {source_desc or display_name}...",
     )
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1024,7 +1229,7 @@ def _probe_stream_with_progress(chosen, display_name, timeout=8):
                     return {"ok": False, "canceled": True, "error": "Cancelado"}
                 if pdiag and pct < 90:
                     pct += 8
-                    pdiag.update(pct, f"Verificando disponibilidade da fonte ({display_name})...")
+                    pdiag.update(pct, f"Verificando disponibilidade ({source_desc or display_name})...")
                 time.sleep(0.15)
             result = fut.result()
             if pdiag and result.get("ok"):
@@ -1099,35 +1304,80 @@ def action_play(params):
             _close_progress_dialog(pdiag)
             pdiag = None
 
-            auto_first = ADDON.getSetting("auto_play_first") == "true"
+            auto_enabled, pref_addon, pref_quality, pref_lang = _get_auto_select_prefs()
             probe_timeout = min(8, max(5, timeout))
             chosen = None
             probe_info = None
+            failed_urls = set()
 
-            if auto_first or len(streams) == 1:
-                for candidate in streams[:4]:
-                    res = _probe_stream_with_progress(candidate, display_name, timeout=probe_timeout)
-                    if res.get("canceled"):
-                        _resolve_failure()
-                        return
-                    if res.get("ok"):
-                        chosen = candidate
-                        probe_info = res
-                        break
-                    xbmc.log(
-                        f"[{ADDON_ID}] skipping unavailable source ({res.get('error')}): {candidate['url']}",
-                        xbmc.LOGWARNING,
+            if auto_enabled:
+                matched = stremio.filter_preferred_streams(
+                    streams,
+                    preferred_addon=pref_addon,
+                    preferred_quality=pref_quality,
+                    preferred_language=pref_lang,
+                )
+                criteria_text = _format_auto_select_criteria(pref_addon, pref_quality, pref_lang)
+
+                if matched:
+                    total_candidates = len(matched)
+                    for attempt_idx, candidate in enumerate(matched, 1):
+                        res = _probe_stream_with_progress(
+                            candidate,
+                            display_name,
+                            timeout=probe_timeout,
+                            attempt_label=f"Auto {attempt_idx}/{total_candidates}",
+                        )
+                        if res.get("canceled"):
+                            _resolve_failure()
+                            return
+                        if res.get("ok"):
+                            chosen = candidate
+                            probe_info = res
+                            break
+                        failed_urls.add(candidate["url"])
+                        xbmc.log(
+                            f"[{ADDON_ID}] auto-select candidate {attempt_idx}/{total_candidates} failed "
+                            f"({res.get('error')}): {candidate['url']}",
+                            xbmc.LOGWARNING,
+                        )
+                    if chosen is None:
+                        _notify(
+                            "Seleção Automática",
+                            f"Fontes ({criteria_text}) falharam • Abrindo listagem...",
+                            icon=xbmcgui.NOTIFICATION_WARNING,
+                            ms=4500,
+                        )
+                else:
+                    _notify(
+                        "Seleção Automática",
+                        f"Nenhuma fonte com ({criteria_text}) • Abrindo listagem...",
+                        icon=xbmcgui.NOTIFICATION_WARNING,
+                        ms=4500,
                     )
-                if chosen is None:
-                    _notify("Stremio Bridge", "Nenhuma fonte respondeu no momento", xbmcgui.NOTIFICATION_ERROR)
+            elif len(streams) == 1:
+                res = _probe_stream_with_progress(streams[0], display_name, timeout=probe_timeout)
+                if res.get("canceled"):
                     _resolve_failure()
                     return
-            else:
-                failed_indices = set()
+                if res.get("ok"):
+                    chosen = streams[0]
+                    probe_info = res
+                else:
+                    failed_urls.add(streams[0]["url"])
+                    _notify(
+                        "Fonte indisponível",
+                        f"{res.get('error') or 'Servidor indisponível'} • Abrindo listagem...",
+                        icon=xbmcgui.NOTIFICATION_WARNING,
+                        ms=4000,
+                    )
+
+            # Manual selection (also acts as automatic fallback whenever auto-selection fails or finds no match)
+            if chosen is None:
                 while True:
                     picker_streams = []
-                    for i, st in enumerate(streams):
-                        if i in failed_indices:
+                    for st in streams:
+                        if st["url"] in failed_urls:
                             marked = dict(st)
                             marked["display_label"] = f"[COLOR FFEF5350][OFFLINE][/COLOR] {st.get('display_label') or st['label']}"
                             picker_streams.append(marked)
@@ -1149,7 +1399,7 @@ def action_play(params):
                         probe_info = res
                         break
 
-                    failed_indices.add(idx)
+                    failed_urls.add(candidate["url"])
                     err_msg = res.get("error") or "Servidor indisponível"
                     _notify(
                         "Fonte indisponível",
@@ -1293,6 +1543,16 @@ def main():
         action_addon_options(params)
     elif action == "config_menu":
         action_config_menu()
+    elif action == "auto_select_menu":
+        action_auto_select_menu()
+    elif action == "pick_pref_addon":
+        action_pick_pref_addon()
+    elif action == "pick_pref_quality":
+        action_pick_pref_quality()
+    elif action == "pick_pref_language":
+        action_pick_pref_language()
+    elif action == "reset_auto_prefs":
+        action_reset_auto_prefs()
     elif action == "trailer_speed":
         action_trailer_speed()
     elif action == "toggle_autoplay":

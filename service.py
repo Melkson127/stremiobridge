@@ -1,17 +1,21 @@
 # -*- coding: utf-8 -*-
-"""Startup service: Nimbus + TMDb + YouTube auto-setup, loading feedback, and Continue Watching monitor."""
+"""Startup service: Nimbus + TMDb + YouTube auto-setup, async zero-freeze trailers, loading feedback, and Continue Watching."""
 
+import os
+import threading
 import time
+from urllib.parse import urlencode
 
 import xbmc
 import xbmcaddon
 import xbmcgui
 import xbmcvfs
 
-from resources.lib import setup_wizard, watch_history
+from resources.lib import setup_wizard, trailer_resolver, watch_history
 
 LOADING_TITLE_PROP = "stremiobridge.loading_title"
 LOADING_TS_PROP = "stremiobridge.loading_ts"
+TRAILER_REQ_PROP = "stremiobridge.trailer_req"
 LOADING_MAX_SECS = 45.0
 
 
@@ -23,6 +27,7 @@ class _PlaybackTracker(xbmc.Player):
     def __init__(self, data_dir):
         super().__init__()
         self.data_dir = data_dir
+        self.trailers_dir = os.path.join(data_dir, "trailers")
         self.active_item = None
         self.last_time = 0.0
         self.last_total = 0.0
@@ -32,6 +37,14 @@ class _PlaybackTracker(xbmc.Player):
         self.loading_dlg = None
         self.loading_title = ""
         self.loading_started = 0.0
+        self._trailer_seq = 0
+        self._trailer_lock = threading.Lock()
+        self._playing_trailer = False
+        self._mpd_server = trailer_resolver.LocalMpdServer()
+
+    def shutdown(self):
+        self._clear_loading_overlay()
+        self._mpd_server.stop()
 
     def _clear_loading_overlay(self):
         try:
@@ -49,8 +62,87 @@ class _PlaybackTracker(xbmc.Player):
         self.loading_title = ""
         self.loading_started = 0.0
 
+    def _poll_trailer_request(self):
+        """Dispatch Nimbus Home trailer requests asynchronously so UI navigation never freezes."""
+        try:
+            win = xbmcgui.Window(10000)
+            raw_url = (win.getProperty(TRAILER_REQ_PROP) or "").strip()
+        except Exception:
+            return
+
+        if not raw_url:
+            return
+
+        try:
+            win.clearProperty(TRAILER_REQ_PROP)
+        except Exception:
+            pass
+
+        if self.isPlaying() or self.loading_title:
+            return
+        if xbmc.getCondVisibility("Window.IsVisible(DialogSelect.xml) | Window.IsVisible(DialogConfirm.xml) | Window.IsActive(fullscreenvideo)"):
+            return
+
+        with self._trailer_lock:
+            self._trailer_seq += 1
+            seq = self._trailer_seq
+
+        t = threading.Thread(target=self._resolve_and_play_trailer, args=(seq, raw_url), daemon=True)
+        t.start()
+
+    def _resolve_and_play_trailer(self, seq, raw_url):
+        """Resolve YouTube trailer in background (~0.25s) and start windowed playback without blocking UI."""
+        vid = trailer_resolver.extract_youtube_id(raw_url)
+        entry = None
+        if vid:
+            try:
+                entry = trailer_resolver.resolve_mpd_xml(vid, timeout=5)
+            except Exception as exc:
+                xbmc.log(f"[plugin.video.stremiobridge] fast trailer resolve warning: {exc}", xbmc.LOGWARNING)
+
+        # Verify user did not scroll away, open a menu, or start a real movie while resolving
+        with self._trailer_lock:
+            if seq != self._trailer_seq:
+                return
+        try:
+            win = xbmcgui.Window(10000)
+            if win.getProperty(LOADING_TITLE_PROP):
+                return
+        except Exception:
+            pass
+        if self.isPlaying():
+            return
+        if xbmc.getCondVisibility(
+            "Window.IsVisible(DialogSelect.xml) | Window.IsVisible(DialogConfirm.xml) | "
+            "Window.IsActive(fullscreenvideo) | ControlGroup(9000).HasFocus"
+        ):
+            return
+
+        focused_trailer = (xbmc.getInfoLabel("ListItem.Trailer") or "").strip()
+        if focused_trailer and focused_trailer != raw_url:
+            return
+
+        self._playing_trailer = True
+        xbmc.executebuiltin("Skin.SetString(TrailerPlaying, true)")
+
+        if entry and entry.get("mpd_xml"):
+            mpd_url = self._mpd_server.register(vid, entry["mpd_xml"])
+            li = xbmcgui.ListItem(path=mpd_url)
+            li.setProperty("inputstream", "inputstream.adaptive")
+            li.setProperty(
+                "inputstream.adaptive.stream_headers",
+                urlencode({"User-Agent": entry["user_agent"]}),
+            )
+            li.setMimeType("application/dash+xml")
+            li.setContentLookup(False)
+            xbmc.log(f"[plugin.video.stremiobridge] playing fast DASH trailer: {vid} via {mpd_url}", xbmc.LOGINFO)
+            self.play(mpd_url, li, windowed=True)
+        else:
+            # Clean fallback to YouTube addon if direct DASH resolution unavailable
+            xbmc.executebuiltin(f"PlayMedia({raw_url},1,noresume)")
+
     def _poll_loading_overlay(self):
-        """Show a smooth background progress bar while Kodi's VideoPlayer demuxes/buffers the stream."""
+        """Show a smooth background progress bar while Kodi's VideoPlayer demuxes/buffers a real movie/episode."""
         try:
             win = xbmcgui.Window(10000)
             title = (win.getProperty(LOADING_TITLE_PROP) or "").strip()
@@ -63,7 +155,6 @@ class _PlaybackTracker(xbmc.Player):
                 self._clear_loading_overlay()
             return False
 
-        # If Kodi is already playing video fullscreen, dismiss immediately
         if self.isPlayingVideo():
             self._clear_loading_overlay()
             return False
@@ -97,7 +188,6 @@ class _PlaybackTracker(xbmc.Player):
             self.loading_title = title
             self.loading_started = started
 
-        # Smooth progress curve (10% -> 92% over ~30s) with elapsed seconds counter
         pct = min(92, int(10 + (elapsed / 30.0) * 82))
         secs = int(elapsed)
         if secs < 4:
@@ -116,11 +206,11 @@ class _PlaybackTracker(xbmc.Player):
         pending = watch_history.get_pending_playback(self.data_dir)
         if not pending:
             return
-        # Accept pending playback initiated within the last 120 seconds
         if time.time() - float(pending.get("started_at") or 0) > 120:
             watch_history.clear_pending_playback(self.data_dir)
             return
         self.active_item = pending
+        self._playing_trailer = False
         self.last_time = float(pending.get("resume_time") or 0)
         self.last_total = float(pending.get("total_time") or 0)
         self.last_save = time.time()
@@ -129,7 +219,7 @@ class _PlaybackTracker(xbmc.Player):
         watch_history.clear_pending_playback(self.data_dir)
 
     def _ensure_fullscreen_video(self):
-        """Dismiss any lingering busy/trailer state and bring VideoPlayer to fullscreen."""
+        """Dismiss any lingering busy/trailer state and bring VideoPlayer to fullscreen for real movies/episodes."""
         if self.switched_fullscreen:
             return
         try:
@@ -165,9 +255,7 @@ class _PlaybackTracker(xbmc.Player):
         if not self.active_item:
             return
 
-        # Guarantee Nimbus does not trap our movie in background trailer mode
         self._ensure_fullscreen_video()
-
         self._enrich_from_player()
         resume_target = int(self.active_item.get("resume_time") or 0)
         if resume_target > 10 and not self.resumed:
@@ -181,6 +269,7 @@ class _PlaybackTracker(xbmc.Player):
                 pass
 
     def poll(self):
+        self._poll_trailer_request()
         is_loading = self._poll_loading_overlay()
         if not self.isPlayingVideo():
             return is_loading
@@ -204,6 +293,14 @@ class _PlaybackTracker(xbmc.Player):
 
     def _flush_stop(self, ended=False):
         self._clear_loading_overlay()
+        if self._playing_trailer and not self.active_item:
+            self._playing_trailer = False
+            try:
+                xbmc.executebuiltin("Skin.Reset(TrailerPlaying)")
+            except Exception:
+                pass
+            return
+
         if not self.active_item:
             return
         try:
@@ -242,15 +339,24 @@ def main():
             addon.setSetting("setup_done", "true")
         except Exception as exc:
             xbmc.log(f"[plugin.video.stremiobridge] auto setup failed: {exc}", xbmc.LOGERROR)
+    else:
+        # Quietly keep Nimbus Timers.xml (TV series + async trailers) and YouTube settings upgraded
+        try:
+            addons_dir = xbmcvfs.translatePath("special://home/addons/")
+            userdata_dir = xbmcvfs.translatePath("special://profile/")
+            setup_wizard.patch_nimbus_trailer_timer(addons_dir)
+            setup_wizard.configure_youtube(userdata_dir)
+        except Exception:
+            pass
 
     monitor = xbmc.Monitor()
     tracker = _PlaybackTracker(_get_data_dir())
     while not monitor.abortRequested():
         is_loading = tracker.poll()
-        wait_secs = 0.5 if is_loading else 1.0
+        wait_secs = 0.25 if not is_loading else 0.5
         if monitor.waitForAbort(wait_secs):
             break
-    tracker._clear_loading_overlay()
+    tracker.shutdown()
 
 
 if __name__ == "__main__":

@@ -41,15 +41,16 @@ _GENRE_PT_MAP = {
 
 _NON_BMP_RE = re.compile(r"[\U00010000-\U0010ffff\u200d\ufe0f]+")
 _QUALITY_PATTERNS = [
-    (4, "4K", "FFFFD54F", re.compile(r"\b(4k|2160p|uhd)\b", re.IGNORECASE)),
-    (3, "1080p", "FF4FC3F7", re.compile(r"\b(1080p|fhd|full\s*hd)\b", re.IGNORECASE)),
-    (2, "720p", "FF81C784", re.compile(r"\b(720p|hd)\b", re.IGNORECASE)),
-    (1, "SD", "FFB0BEC5", re.compile(r"\b(480p|360p|sd|cam|ts)\b", re.IGNORECASE)),
+    (4, "4k", "4K", "FFFFD54F", re.compile(r"\b(4k|2160p|uhd)\b", re.IGNORECASE)),
+    (3, "1080p", "1080p", "FF4FC3F7", re.compile(r"\b(1080p|fhd|full\s*hd)\b", re.IGNORECASE)),
+    (2, "720p", "720p", "FF81C784", re.compile(r"\b(720p|hd)\b", re.IGNORECASE)),
+    (1, "sd", "SD", "FFB0BEC5", re.compile(r"\b(480p|360p|sd|cam|ts)\b", re.IGNORECASE)),
 ]
 _AUDIO_PATTERNS = [
-    ("Dual Áudio", "FFA5D6A7", re.compile(r"\b(dual|multi)\b", re.IGNORECASE)),
-    ("Dublado", "FF80CBC4", re.compile(r"\b(dublado|dub|pt[\s\-]?br|portugu[eê]s)\b", re.IGNORECASE)),
-    ("Legendado", "FFFFCC80", re.compile(r"\b(legendado|leg|sub)\b", re.IGNORECASE)),
+    ("dual", "Dual Áudio", "FFA5D6A7", re.compile(r"\b(dual|multi)\b", re.IGNORECASE)),
+    ("dublado", "Dublado", "FF80CBC4", re.compile(r"\b(dublado|dub|pt[\s\-]?br|portugu[eê]s|nacional)\b", re.IGNORECASE)),
+    ("legendado", "Legendado", "FFFFCC80", re.compile(r"\b(legendado|leg|sub)\b", re.IGNORECASE)),
+    ("original", "Original", "FFCE93D8", re.compile(r"\b(original|ingl[eê]s|english|eng)\b", re.IGNORECASE)),
 ]
 
 
@@ -436,6 +437,30 @@ def format_stream_label(stream, addon_name=""):
     return name
 
 
+def detect_stream_traits(stream, addon_name=""):
+    """Extract normalized (quality_key, quality_rank, audio_key) from a Stremio stream object."""
+    raw_name = clean_display_text(stream.get("name") or addon_name or "Stream")
+    raw_title = stream.get("title") or stream.get("description") or ""
+    title_lines = [clean_display_text(p) for p in str(raw_title).splitlines() if clean_display_text(p)]
+    combined = " ".join([raw_name] + title_lines)
+
+    quality_key = ""
+    quality_rank = 0
+    for rank, qkey, _, _, rx in _QUALITY_PATTERNS:
+        if rx.search(combined):
+            quality_key = qkey
+            quality_rank = rank
+            break
+
+    audio_key = ""
+    for akey, _, _, rx in _AUDIO_PATTERNS:
+        if rx.search(combined):
+            audio_key = akey
+            break
+
+    return quality_key, quality_rank, audio_key
+
+
 def format_stream_display(stream, addon_name=""):
     """Build rich two-line Kodi dialog labels (label, label2, quality_rank) for a stream."""
     raw_name = clean_display_text(stream.get("name") or addon_name or "Stream")
@@ -445,14 +470,14 @@ def format_stream_display(stream, addon_name=""):
 
     quality_rank = 0
     quality_badge = ""
-    for rank, tag, color, rx in _QUALITY_PATTERNS:
+    for rank, _, tag, color, rx in _QUALITY_PATTERNS:
         if rx.search(combined):
             quality_rank = rank
             quality_badge = f"[B][COLOR {color}]{tag}[/COLOR][/B]"
             break
 
     audio_badge = ""
-    for tag, color, rx in _AUDIO_PATTERNS:
+    for _, tag, color, rx in _AUDIO_PATTERNS:
         if rx.search(combined):
             audio_badge = f"[COLOR {color}]{tag}[/COLOR]"
             break
@@ -550,6 +575,7 @@ def gather_streams(addons, media_type, video_id, timeout=10):
                 if not kodi_url:
                     continue
                 display_label, display_label2, quality_rank = format_stream_display(st, addon_name)
+                quality_key, _, audio_key = detect_stream_traits(st, addon_name)
                 results.append({
                     "addon": addon_name,
                     "logo": addon_logo,
@@ -557,12 +583,65 @@ def gather_streams(addons, media_type, video_id, timeout=10):
                     "display_label": display_label,
                     "display_label2": display_label2,
                     "quality_rank": quality_rank,
+                    "quality_key": quality_key,
+                    "audio_key": audio_key,
                     "url": kodi_url,
                     "raw": st,
                 })
 
     results.sort(key=lambda item: item["quality_rank"], reverse=True)
     return results
+
+
+def filter_preferred_streams(streams, preferred_addon="", preferred_quality="any", preferred_language="any"):
+    """Filter gathered streams by preferred addon, quality, and audio language while preserving rank order."""
+    pref_addon = clean_display_text(preferred_addon or "").lower()
+    if pref_addon in ("", "any", "qualquer"):
+        pref_addon = ""
+
+    pref_quality = (preferred_quality or "any").strip().lower()
+    if pref_quality in ("", "any", "qualquer"):
+        pref_quality = ""
+
+    pref_lang = (preferred_language or "any").strip().lower()
+    if pref_lang in ("", "any", "qualquer"):
+        pref_lang = ""
+
+    matched = []
+    for st in streams or []:
+        addon_clean = clean_display_text(st.get("addon") or "").lower()
+        if pref_addon and pref_addon not in addon_clean:
+            continue
+
+        qkey = (st.get("quality_key") or "").strip().lower()
+        akey = (st.get("audio_key") or "").strip().lower()
+        if not qkey or not akey:
+            det_q, _, det_a = detect_stream_traits(st.get("raw") or {"name": st.get("label", "")}, st.get("addon", ""))
+            qkey = qkey or det_q
+            akey = akey or det_a
+
+        if pref_quality and qkey != pref_quality:
+            continue
+
+        if pref_lang:
+            if pref_lang == "dublado":
+                if akey not in ("dublado", "dual"):
+                    continue
+            elif pref_lang == "dual":
+                if akey != "dual":
+                    continue
+            elif pref_lang == "legendado":
+                if akey != "legendado":
+                    continue
+            elif pref_lang == "original":
+                if akey not in ("original", "dual"):
+                    continue
+            elif akey != pref_lang:
+                continue
+
+        matched.append(st)
+
+    return matched
 
 
 def gather_subtitles(addons, media_type, video_id, timeout=10):
