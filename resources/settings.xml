@@ -1,23 +1,170 @@
 <?xml version="1.0" encoding="utf-8" standalone="yes"?>
-<settings>
-    <category label="Addons Stremio">
-        <setting id="stremio_email" type="text" label="E-mail da conta Stremio (opcional)" default=""/>
-        <setting id="stremio_password" type="text" option="hidden" label="Senha da conta Stremio (opcional)" default=""/>
-        <setting type="action" label="Sincronizar addons da conta Stremio agora" action="RunPlugin(plugin://plugin.video.stremiobridge/?action=sync_stremio)"/>
-        <setting type="sep"/>
-        <setting id="addon_url_1" type="text" label="URL manifest.json #1 (ex: BestCine)" default=""/>
-        <setting id="addon_url_2" type="text" label="URL manifest.json #2 (ex: Fenix Flix)" default=""/>
-        <setting id="addon_url_3" type="text" label="URL manifest.json #3 (ex: FrostStream)" default=""/>
-        <setting id="addon_url_4" type="text" label="URL manifest.json #4 (ex: Veyra / Legendas)" default=""/>
-        <setting id="addon_url_5" type="text" label="URL manifest.json #5" default=""/>
-        <setting id="addon_url_6" type="text" label="URL manifest.json #6" default=""/>
-        <setting id="synced_addons_json" type="text" visible="false" default="[]"/>
-    </category>
-    <category label="Interface e Reprodução">
-        <setting id="auto_setup_nimbus" type="bool" label="Instalar e configurar skin Nimbus + TMDb Helper automaticamente" default="true"/>
-        <setting type="action" label="Executar autoconfiguração (Nimbus + TMDb Helper) agora" action="RunPlugin(plugin://plugin.video.stremiobridge/?action=run_setup)"/>
-        <setting id="setup_done" type="bool" visible="false" default="false"/>
-        <setting id="auto_play_first" type="bool" label="Reproduzir primeiro stream HTTP automaticamente" default="false"/>
-        <setting id="request_timeout" type="slider" label="Timeout por addon (segundos)" default="10" range="3,1,30" option="int"/>
-    </category>
+<settings version="1">
+    <section id="plugin.video.stremiobridge">
+        <category id="addons" label="Addons Stremio" help="Adicione ou sincronize addons HTTP compatíveis com o protocolo Stremio.">
+            <group id="1" label="Gerenciamento Visual">
+                <setting id="open_addon_manager" type="action" label="Abrir Gerenciador Visual de Addons (com imagens)" help="Adicione links manifest.json vendo o logo e o status de cada addon imediatamente.">
+                    <level>0</level>
+                    <data>ActivateWindow(Videos,plugin://plugin.video.stremiobridge/?action=manage_addons,return)</data>
+                    <control type="button" format="action">
+                        <close>true</close>
+                    </control>
+                </setting>
+            </group>
+            <group id="2" label="Conta Stremio (Sincronização)">
+                <setting id="stremio_email" type="string" label="E-mail da conta Stremio" help="Opcional: usado para importar automaticamente todos os addons HTTP da sua conta Stremio.">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>E-mail da conta Stremio</heading>
+                    </control>
+                </setting>
+                <setting id="stremio_password" type="string" label="Senha da conta Stremio" help="Senha da conta Stremio (oculta na tela).">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>Senha da conta Stremio</heading>
+                        <hidden>true</hidden>
+                    </control>
+                </setting>
+                <setting id="sync_stremio_btn" type="action" label="Sincronizar addons da conta Stremio agora" help="Faz login em api.strem.io e importa seus addons HTTP.">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.video.stremiobridge/?action=sync_stremio)</data>
+                    <control type="button" format="action"/>
+                </setting>
+                <setting id="synced_addons_json" type="string" label="Addons sincronizados">
+                    <level>0</level>
+                    <default>[]</default>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <visible>false</visible>
+                    <control type="edit" format="string"/>
+                </setting>
+            </group>
+            <group id="3" label="URLs Manuais (manifest.json)">
+                <setting id="addon_url_1" type="string" label="Addon #1 (manifest.json)" help="Exemplo: https://fenixflix.fenixhub.online/manifest.json">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>URL manifest.json #1</heading>
+                    </control>
+                </setting>
+                <setting id="addon_url_2" type="string" label="Addon #2 (manifest.json)" help="Segunda URL de addon Stremio.">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>URL manifest.json #2</heading>
+                    </control>
+                </setting>
+                <setting id="addon_url_3" type="string" label="Addon #3 (manifest.json)" help="Terceira URL de addon Stremio.">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>URL manifest.json #3</heading>
+                    </control>
+                </setting>
+                <setting id="addon_url_4" type="string" label="Addon #4 (manifest.json)" help="Quarta URL de addon Stremio (ex.: legendas).">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>URL manifest.json #4</heading>
+                    </control>
+                </setting>
+                <setting id="addon_url_5" type="string" label="Addon #5 (manifest.json)" help="Quinta URL de addon Stremio.">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>URL manifest.json #5</heading>
+                    </control>
+                </setting>
+                <setting id="addon_url_6" type="string" label="Addon #6 (manifest.json)" help="Sexta URL de addon Stremio.">
+                    <level>0</level>
+                    <default/>
+                    <constraints>
+                        <allowempty>true</allowempty>
+                    </constraints>
+                    <control type="edit" format="string">
+                        <heading>URL manifest.json #6</heading>
+                    </control>
+                </setting>
+            </group>
+        </category>
+
+        <category id="interface" label="Interface e Trailers" help="Configure a skin Nimbus, menus da Home, TMDb Helper e velocidade dos trailers via YouTube.">
+            <group id="1" label="Autoconfiguração (Nimbus + TMDb + YouTube)">
+                <setting id="auto_setup_nimbus" type="boolean" label="Configurar Nimbus + TMDb Helper + YouTube automaticamente" help="Executa a configuração automática na primeira inicialização do Kodi.">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="trailer_delay_secs" type="integer" label="Tempo de espera para iniciar trailer na Home (segundos)" help="Tempo antes de tocar o trailer ao parar em um título (recomendado: 3 segundos para evitar travamentos).">
+                    <level>0</level>
+                    <default>3</default>
+                    <constraints>
+                        <minimum>1</minimum>
+                        <step>1</step>
+                        <maximum>10</maximum>
+                    </constraints>
+                    <control type="slider" format="integer">
+                        <popup>false</popup>
+                    </control>
+                </setting>
+                <setting id="run_setup_btn" type="action" label="Aplicar autoconfiguração (Nimbus + Trailers Rápidos) agora" help="Aplica menus Filmes/Séries, YouTube otimizado sem DASH lento e trailers automáticos na Home.">
+                    <level>0</level>
+                    <data>RunPlugin(plugin://plugin.video.stremiobridge/?action=run_setup)</data>
+                    <control type="button" format="action"/>
+                </setting>
+                <setting id="setup_done" type="boolean" label="Setup concluído">
+                    <level>0</level>
+                    <default>false</default>
+                    <visible>false</visible>
+                    <control type="toggle"/>
+                </setting>
+            </group>
+        </category>
+
+        <category id="playback" label="Reprodução" help="Opções de escolha de fontes HTTP e tempo limite de resposta.">
+            <group id="1" label="Fontes e Rede">
+                <setting id="auto_play_first" type="boolean" label="Reproduzir primeira fonte automaticamente" help="Se desativado, exibe a lista detalhada com qualidade, áudio e logo do addon.">
+                    <level>0</level>
+                    <default>false</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="request_timeout" type="integer" label="Timeout por addon (segundos)" help="Tempo máximo de espera por resposta de cada addon Stremio.">
+                    <level>0</level>
+                    <default>10</default>
+                    <constraints>
+                        <minimum>3</minimum>
+                        <step>1</step>
+                        <maximum>30</maximum>
+                    </constraints>
+                    <control type="slider" format="integer">
+                        <popup>false</popup>
+                    </control>
+                </setting>
+            </group>
+        </category>
+    </section>
 </settings>

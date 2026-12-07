@@ -3,11 +3,69 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
-from urllib.parse import quote, urlencode
+import os
+import re
+import ssl
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qsl, quote, urlencode
 from urllib.request import Request, urlopen
 
 STREMIO_API_BASE = "https://api.strem.io/api"
-DEFAULT_USER_AGENT = "StremioBridge/1.0 (Kodi)"
+CINEMETA_BASE = "https://v3-cinemeta.strem.io"
+DEFAULT_USER_AGENT = "StremioBridge/1.4 (Kodi)"
+
+_GENRE_PT_MAP = {
+    "Action": "Ação",
+    "Adventure": "Aventura",
+    "Animation": "Animação",
+    "Biography": "Biografia",
+    "Comedy": "Comédia",
+    "Crime": "Crime",
+    "Documentary": "Documentário",
+    "Drama": "Drama",
+    "Family": "Família",
+    "Fantasy": "Fantasia",
+    "History": "História",
+    "Horror": "Terror",
+    "Music": "Música",
+    "Musical": "Musical",
+    "Mystery": "Mistério",
+    "Romance": "Romance",
+    "Sci-Fi": "Ficção Científica",
+    "Science Fiction": "Ficção Científica",
+    "Sport": "Esporte",
+    "Thriller": "Suspense",
+    "War": "Guerra",
+    "Western": "Faroeste",
+}
+
+_NON_BMP_RE = re.compile(r"[\U00010000-\U0010ffff\u200d\ufe0f]+")
+_QUALITY_PATTERNS = [
+    (4, "4K", "FFFFD54F", re.compile(r"\b(4k|2160p|uhd)\b", re.IGNORECASE)),
+    (3, "1080p", "FF4FC3F7", re.compile(r"\b(1080p|fhd|full\s*hd)\b", re.IGNORECASE)),
+    (2, "720p", "FF81C784", re.compile(r"\b(720p|hd)\b", re.IGNORECASE)),
+    (1, "SD", "FFB0BEC5", re.compile(r"\b(480p|360p|sd|cam|ts)\b", re.IGNORECASE)),
+]
+_AUDIO_PATTERNS = [
+    ("Dual Áudio", "FFA5D6A7", re.compile(r"\b(dual|multi)\b", re.IGNORECASE)),
+    ("Dublado", "FF80CBC4", re.compile(r"\b(dublado|dub|pt[\s\-]?br|portugu[eê]s)\b", re.IGNORECASE)),
+    ("Legendado", "FFFFCC80", re.compile(r"\b(legendado|leg|sub)\b", re.IGNORECASE)),
+]
+
+
+def _build_ssl_context():
+    """Prefer Kodi's bundled CA bundle when available so HTTPS streams validate cleanly."""
+    candidates = []
+    try:
+        import xbmcvfs
+        candidates.append(xbmcvfs.translatePath("special://xbmc/system/certs/cacert.pem"))
+    except Exception:
+        pass
+    candidates.append(r"C:\Program Files\Kodi\system\certs\cacert.pem")
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return ssl.create_default_context(cafile=path)
+    return ssl.create_default_context()
 
 
 def _http_json(url, method="GET", payload=None, timeout=10):
@@ -22,9 +80,112 @@ def _http_json(url, method="GET", payload=None, timeout=10):
         headers["Content-Type"] = "application/json"
 
     req = Request(url, data=data, headers=headers, method=method)
-    with urlopen(req, timeout=timeout) as resp:
+    with urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
     return json.loads(raw)
+
+
+def probe_stream_url(kodi_url, timeout=8):
+    """Follow redirects and validate that a stream URL serves media (not HTML/4xx/5xx).
+
+    Returns a dict: {ok, final_url, content_type, status, error}.
+    """
+    raw = (kodi_url or "").strip()
+    if not raw:
+        return {"ok": False, "final_url": "", "content_type": "", "status": 0, "error": "URL vazia"}
+
+    if "|" in raw:
+        base_url, header_qs = raw.split("|", 1)
+        extra_headers = dict(parse_qsl(header_qs, keep_blank_values=True))
+    else:
+        base_url, header_qs = raw, ""
+        extra_headers = {}
+
+    headers = {
+        "User-Agent": extra_headers.get("User-Agent") or "Kodi/21.3",
+        "Range": "bytes=0-1023",
+    }
+    for k, v in extra_headers.items():
+        if k.lower() != "range":
+            headers[k] = v
+
+    req = Request(base_url, headers=headers, method="GET")
+    try:
+        with urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            final_base = resp.geturl() or base_url
+            raw_ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            sample = resp.read(256)
+    except HTTPError as exc:
+        return {
+            "ok": False,
+            "final_url": raw,
+            "content_type": "",
+            "status": int(exc.code),
+            "error": f"HTTP {exc.code}",
+        }
+    except URLError as exc:
+        return {
+            "ok": False,
+            "final_url": raw,
+            "content_type": "",
+            "status": 0,
+            "error": str(exc.reason or exc),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "final_url": raw,
+            "content_type": "",
+            "status": 0,
+            "error": str(exc),
+        }
+
+    if status >= 400:
+        return {
+            "ok": False,
+            "final_url": raw,
+            "content_type": raw_ct,
+            "status": status,
+            "error": f"HTTP {status}",
+        }
+
+    # Reject HTML/error pages disguised as 200 OK (common on dead proxy servers)
+    if raw_ct in ("text/html", "application/json", "text/xml", "application/xml") or (
+        raw_ct.startswith("text/") and raw_ct not in ("text/plain",)
+    ):
+        return {
+            "ok": False,
+            "final_url": raw,
+            "content_type": raw_ct,
+            "status": status,
+            "error": f"Resposta inválida ({raw_ct})",
+        }
+
+    if sample and sample.lstrip().lower().startswith((b"<!doctype html", b"<html")):
+        return {
+            "ok": False,
+            "final_url": raw,
+            "content_type": raw_ct or "text/html",
+            "status": status,
+            "error": "Servidor retornou página HTML",
+        }
+
+    final_kodi_url = f"{final_base}|{header_qs}" if header_qs else final_base
+    return {
+        "ok": True,
+        "final_url": final_kodi_url,
+        "content_type": raw_ct,
+        "status": status,
+        "error": "",
+    }
+
+
+def clean_display_text(text):
+    """Remove emojis/symbols that Kodi fonts cannot render and normalize spacing."""
+    cleaned = _NON_BMP_RE.sub("", str(text or ""))
+    cleaned = re.sub(r"[ \t]+", " ", cleaned)
+    return cleaned.strip()
 
 
 def normalize_base_url(manifest_or_base_url):
@@ -89,6 +250,151 @@ def get_meta(base_url, media_type, item_id, timeout=10):
     return data.get("meta", {})
 
 
+def extract_youtube_trailer_url(meta):
+    """Extract a Kodi plugin.video.youtube trailer URL from a Stremio/Cinemeta meta dict."""
+    if not isinstance(meta, dict):
+        return ""
+    existing = (meta.get("trailer") or "").strip()
+    if existing.startswith("plugin://"):
+        return existing
+
+    yt_id = ""
+    for entry in meta.get("trailers") or []:
+        if isinstance(entry, dict) and entry.get("source"):
+            yt_id = str(entry["source"]).strip()
+            break
+    if not yt_id:
+        for entry in meta.get("trailerStreams") or []:
+            if isinstance(entry, dict) and entry.get("ytId"):
+                yt_id = str(entry["ytId"]).strip()
+                break
+    if not yt_id:
+        return ""
+    return f"plugin://plugin.video.youtube/play/?video_id={quote(yt_id, safe='')}"
+
+
+def parse_runtime_seconds(raw_runtime):
+    """Parse runtime strings like '169 min' or '2h 15m' into seconds."""
+    text = str(raw_runtime or "").strip().lower()
+    if not text:
+        return 0
+    hm = re.search(r"(\d+)\s*h\s*(\d+)?", text)
+    if hm:
+        hours = int(hm.group(1))
+        mins = int(hm.group(2) or 0)
+        return (hours * 60 + mins) * 60
+    mm = re.search(r"(\d+)", text)
+    if mm:
+        val = int(mm.group(1))
+        return val * 60 if val < 600 else val
+    return 0
+
+
+def translate_genres(genres):
+    """Translate common English Cinemeta genres to PT-BR for Nimbus Hero display."""
+    out = []
+    for g in genres or []:
+        clean = clean_display_text(g)
+        if clean:
+            out.append(_GENRE_PT_MAP.get(clean, clean))
+    return out
+
+
+def fetch_cinemeta_enrichment(media_type, imdb_id, timeout=5):
+    """Fetch Hero fanart, clearlogo, YouTube trailer, year, rating, and genres from Cinemeta."""
+    clean_id = (imdb_id or "").strip()
+    if not clean_id.startswith("tt"):
+        return {}
+    cm_type = "series" if media_type in ("series", "tv", "tvshow") else "movie"
+    try:
+        meta = get_meta(CINEMETA_BASE, cm_type, clean_id, timeout=timeout)
+    except Exception:
+        return {}
+    if not isinstance(meta, dict) or not meta:
+        return {}
+    return {
+        "background": (meta.get("background") or "").strip(),
+        "logo": (meta.get("logo") or "").strip(),
+        "trailer": extract_youtube_trailer_url(meta),
+        "releaseInfo": str(meta.get("releaseInfo") or meta.get("year") or "").strip(),
+        "imdbRating": str(meta.get("imdbRating") or "").strip(),
+        "genres": translate_genres(meta.get("genres") or []),
+        "runtime": str(meta.get("runtime") or "").strip(),
+        "poster": (meta.get("poster") or "").strip(),
+    }
+
+
+def enrich_catalog_metas(metas, media_type, cache_get=None, cache_save=None, timeout=5, max_workers=10):
+    """Enrich catalog items missing Hero background/clearlogo/trailer via Cinemeta in parallel."""
+    if not metas:
+        return []
+
+    enriched = [dict(m) for m in metas]
+    to_fetch = []
+
+    for idx, meta in enumerate(enriched):
+        item_id = str(meta.get("id") or "").strip()
+        if not item_id.startswith("tt"):
+            continue
+        has_bg = bool((meta.get("background") or "").strip())
+        has_logo = bool((meta.get("logo") or "").strip())
+        has_trailer = bool(extract_youtube_trailer_url(meta))
+        if has_bg and has_logo and has_trailer:
+            if not meta.get("trailer"):
+                meta["trailer"] = extract_youtube_trailer_url(meta)
+            continue
+
+        cached = cache_get(item_id) if cache_get else None
+        if cached:
+            _merge_enrichment(meta, cached)
+        else:
+            to_fetch.append((idx, item_id))
+
+    if to_fetch:
+        fetched_map = {}
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(to_fetch))) as pool:
+            futures = {
+                pool.submit(fetch_cinemeta_enrichment, media_type, item_id, timeout): (idx, item_id)
+                for idx, item_id in to_fetch
+            }
+            for fut in as_completed(futures):
+                idx, item_id = futures[fut]
+                try:
+                    info = fut.result() or {}
+                except Exception:
+                    info = {}
+                if info:
+                    _merge_enrichment(enriched[idx], info)
+                    fetched_map[item_id] = info
+        if cache_save and fetched_map:
+            try:
+                cache_save(fetched_map)
+            except Exception:
+                pass
+
+    return enriched
+
+
+def _merge_enrichment(meta, info):
+    """Fill missing artwork, trailer, and metadata fields without overwriting addon PT-BR text."""
+    if not meta.get("background") and info.get("background"):
+        meta["background"] = info["background"]
+    if not meta.get("logo") and info.get("logo"):
+        meta["logo"] = info["logo"]
+    if not meta.get("trailer") and info.get("trailer"):
+        meta["trailer"] = info["trailer"]
+    if not meta.get("poster") and info.get("poster"):
+        meta["poster"] = info["poster"]
+    if not meta.get("releaseInfo") and not meta.get("year") and info.get("releaseInfo"):
+        meta["releaseInfo"] = info["releaseInfo"]
+    if not meta.get("imdbRating") and info.get("imdbRating"):
+        meta["imdbRating"] = info["imdbRating"]
+    if not meta.get("genres") and info.get("genres"):
+        meta["genres"] = info["genres"]
+    if not meta.get("runtime") and info.get("runtime"):
+        meta["runtime"] = info["runtime"]
+
+
 def get_streams(base_url, media_type, video_id, timeout=10):
     """Fetch playable streams for a movie or episode from one add-on."""
     base = normalize_base_url(base_url)
@@ -121,11 +427,72 @@ def format_kodi_stream_url(stream):
 
 def format_stream_label(stream, addon_name=""):
     """Build a human-readable label for Kodi's stream selection dialog."""
-    name = (stream.get("name") or addon_name or "Stream").strip()
-    title = (stream.get("title") or stream.get("description") or "").strip().replace("\n", " | ")
+    name = clean_display_text(stream.get("name") or addon_name or "Stream")
+    raw_title = stream.get("title") or stream.get("description") or ""
+    lines = [clean_display_text(part) for part in str(raw_title).splitlines() if clean_display_text(part)]
+    title = " | ".join(lines)
     if title and title != name:
         return f"[{name}] {title}"
     return name
+
+
+def format_stream_display(stream, addon_name=""):
+    """Build rich two-line Kodi dialog labels (label, label2, quality_rank) for a stream."""
+    raw_name = clean_display_text(stream.get("name") or addon_name or "Stream")
+    raw_title = stream.get("title") or stream.get("description") or ""
+    title_lines = [clean_display_text(p) for p in str(raw_title).splitlines() if clean_display_text(p)]
+    combined = " ".join([raw_name] + title_lines)
+
+    quality_rank = 0
+    quality_badge = ""
+    for rank, tag, color, rx in _QUALITY_PATTERNS:
+        if rx.search(combined):
+            quality_rank = rank
+            quality_badge = f"[B][COLOR {color}]{tag}[/COLOR][/B]"
+            break
+
+    audio_badge = ""
+    for tag, color, rx in _AUDIO_PATTERNS:
+        if rx.search(combined):
+            audio_badge = f"[COLOR {color}]{tag}[/COLOR]"
+            break
+
+    # Extract server/source name (often the last line in multi-line Stremio stream titles)
+    source_hint = ""
+    if len(title_lines) >= 2:
+        source_hint = title_lines[-1]
+    elif title_lines and title_lines[0] != raw_name:
+        source_hint = title_lines[0]
+
+    primary_parts = []
+    if quality_badge:
+        primary_parts.append(quality_badge)
+    if audio_badge:
+        primary_parts.append(audio_badge)
+    if source_hint and source_hint.lower() not in (addon_name or "").lower():
+        primary_parts.append(f"[B]{source_hint}[/B]")
+    elif not primary_parts:
+        primary_parts.append(f"[B]{raw_name}[/B]")
+
+    display_label = "  •  ".join(primary_parts)
+
+    secondary_parts = []
+    if addon_name:
+        secondary_parts.append(clean_display_text(addon_name))
+    elif raw_name:
+        secondary_parts.append(raw_name)
+
+    extra_lines = [line for line in title_lines if line != source_hint]
+    for line in extra_lines[:2]:
+        if line and line not in secondary_parts:
+            secondary_parts.append(line)
+
+    hints = stream.get("behaviorHints") or {}
+    if (hints.get("proxyHeaders") or {}).get("request"):
+        secondary_parts.append("Headers")
+
+    display_label2 = "  •  ".join(secondary_parts) if secondary_parts else raw_name
+    return display_label, display_label2, quality_rank
 
 
 def _supports_resource(manifest, resource_name, media_type, video_id):
@@ -171,7 +538,9 @@ def gather_streams(addons, media_type, video_id, timeout=10):
         }
         for fut in as_completed(futures):
             addon = futures[fut]
-            addon_name = addon.get("manifest", {}).get("name") or addon["base_url"]
+            manifest = addon.get("manifest", {})
+            addon_name = manifest.get("name") or addon["base_url"]
+            addon_logo = (manifest.get("logo") or "").strip()
             try:
                 streams = fut.result() or []
             except Exception:
@@ -180,12 +549,19 @@ def gather_streams(addons, media_type, video_id, timeout=10):
                 kodi_url = format_kodi_stream_url(st)
                 if not kodi_url:
                     continue
+                display_label, display_label2, quality_rank = format_stream_display(st, addon_name)
                 results.append({
                     "addon": addon_name,
+                    "logo": addon_logo,
                     "label": format_stream_label(st, addon_name),
+                    "display_label": display_label,
+                    "display_label2": display_label2,
+                    "quality_rank": quality_rank,
                     "url": kodi_url,
                     "raw": st,
                 })
+
+    results.sort(key=lambda item: item["quality_rank"], reverse=True)
     return results
 
 

@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.stremiobridge" name="Stremio Bridge" version="1.0.0" provider-name="StremioBridge">
+<addon id="plugin.video.stremiobridge" name="Stremio Bridge" version="1.4.1" provider-name="StremioBridge">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="script.module.requests" version="2.25.1"/>
         <import addon="plugin.video.themoviedb.helper" version="5.0.0"/>
+        <import addon="plugin.video.youtube" version="7.0.0" optional="true"/>
         <import addon="resource.language.pt_br" version="11.0.0"/>
     </requires>
     <extension point="xbmc.python.pluginsource" library="default.py">
@@ -11,9 +12,9 @@
     </extension>
     <extension point="xbmc.service" library="service.py"/>
     <extension point="xbmc.addon.metadata">
-        <summary lang="en_GB">Native Kodi bridge for Stremio HTTP addons with Nimbus + TMDb Helper auto-setup</summary>
-        <summary lang="pt_BR">Ponte nativa no Kodi para addons HTTP do Stremio com autoconfiguração Nimbus + TMDb Helper</summary>
-        <description lang="pt_BR">Integra addons do protocolo Stremio (HTTP/legendas) diretamente na interface nativa do Kodi, instalando e configurando automaticamente a skin Nimbus e o TMDb Helper em Português (Brasil).</description>
+        <summary lang="en_GB">Native Kodi bridge for Stremio HTTP addons with Nimbus + TMDb Helper + YouTube Trailers auto-setup</summary>
+        <summary lang="pt_BR">Ponte nativa no Kodi para addons HTTP do Stremio com autoconfiguração Nimbus + TMDb Helper + Trailers YouTube</summary>
+        <description lang="pt_BR">Integra addons do protocolo Stremio (HTTP/legendas) diretamente na interface nativa do Kodi, instalando e configurando automaticamente a skin Nimbus, o TMDb Helper em Português (Brasil) e o YouTube para trailers na Home.</description>
         <platform>all</platform>
         <license>MIT</license>
     </extension>
