@@ -1,0 +1,363 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<window>
+    <defaultcontrol always="true">200</defaultcontrol>
+    <animation effect="fade" start="0" end="100" time="160">WindowOpen</animation>
+    <animation effect="fade" start="100" end="0" time="120">WindowClose</animation>
+    <coordinates>
+        <system>1</system>
+        <left>0</left>
+        <top>0</top>
+    </coordinates>
+    <controls>
+        <!-- Fullscreen dark backdrop + subtle movie fanart -->
+        <control type="image">
+            <left>0</left>
+            <top>0</top>
+            <width>1920</width>
+            <height>1080</height>
+            <texture colordiffuse="E606080D">white.png</texture>
+        </control>
+        <control type="image">
+            <left>0</left>
+            <top>0</top>
+            <width>1920</width>
+            <height>1080</height>
+            <aspectratio>scale</aspectratio>
+            <texture colordiffuse="26FFFFFF">$INFO[Window.Property(picker.fanart)]</texture>
+            <visible>!String.IsEmpty(Window.Property(picker.fanart))</visible>
+        </control>
+
+        <!-- Main Modal Card -->
+        <control type="group">
+            <left>220</left>
+            <top>85</top>
+            <width>1480</width>
+            <height>910</height>
+
+            <!-- Outer subtle border glow -->
+            <control type="image">
+                <left>-2</left>
+                <top>-2</top>
+                <width>1484</width>
+                <height>914</height>
+                <texture border="16" colordiffuse="334FC3F7">card.png</texture>
+            </control>
+            <!-- Card surface -->
+            <control type="image">
+                <left>0</left>
+                <top>0</top>
+                <width>1480</width>
+                <height>910</height>
+                <texture border="16" colordiffuse="F5111620">card.png</texture>
+            </control>
+
+            <!-- Header Poster -->
+            <control type="image">
+                <left>36</left>
+                <top>28</top>
+                <width>68</width>
+                <height>100</height>
+                <aspectratio>keep</aspectratio>
+                <texture fallback="DefaultVideo.png">$INFO[Window.Property(picker.poster)]</texture>
+            </control>
+
+            <!-- Header Title & Subtitle -->
+            <control type="label">
+                <left>124</left>
+                <top>34</top>
+                <width>1220</width>
+                <height>44</height>
+                <font>font14</font>
+                <textcolor>FFFFFFFF</textcolor>
+                <label>[B]$INFO[Window.Property(picker.title)][/B]</label>
+            </control>
+            <control type="label">
+                <left>124</left>
+                <top>82</top>
+                <width>1220</width>
+                <height>34</height>
+                <font>font12</font>
+                <textcolor>FF90A4AE</textcolor>
+                <label>$INFO[Window.Property(picker.subtitle)]</label>
+            </control>
+
+            <!-- Close Button (mouse friendly) -->
+            <control type="button" id="300">
+                <left>1396</left>
+                <top>30</top>
+                <width>52</width>
+                <height>52</height>
+                <font>font13</font>
+                <align>center</align>
+                <aligny>center</aligny>
+                <label>✕</label>
+                <textcolor>FFB0BEC5</textcolor>
+                <focusedcolor>FF0B111A</focusedcolor>
+                <texturefocus border="20" colordiffuse="FF4FC3F7">pill.png</texturefocus>
+                <texturenofocus border="20" colordiffuse="66222A38">pill.png</texturenofocus>
+                <ondown>100</ondown>
+                <onleft>100</onleft>
+            </control>
+
+            <!-- Addon Filter Badges Bar (Horizontal List id=100) -->
+            <control type="list" id="100">
+                <left>36</left>
+                <top>148</top>
+                <width>1408</width>
+                <height>64</height>
+                <orientation>horizontal</orientation>
+                <scrolltime>160</scrolltime>
+                <onup>300</onup>
+                <ondown>200</ondown>
+                <itemlayout width="248" height="60">
+                    <!-- Inactive pill -->
+                    <control type="image">
+                        <left>0</left>
+                        <top>4</top>
+                        <width>236</width>
+                        <height>50</height>
+                        <texture border="20" colordiffuse="CC1D2432">pill.png</texture>
+                        <visible>!String.IsEqual(ListItem.Property(active),true)</visible>
+                    </control>
+                    <!-- Active selected pill -->
+                    <control type="image">
+                        <left>0</left>
+                        <top>4</top>
+                        <width>236</width>
+                        <height>50</height>
+                        <texture border="20" colordiffuse="FF4FC3F7">pill.png</texture>
+                        <visible>String.IsEqual(ListItem.Property(active),true)</visible>
+                    </control>
+                    <control type="image">
+                        <left>14</left>
+                        <top>14</top>
+                        <width>30</width>
+                        <height>30</height>
+                        <aspectratio>keep</aspectratio>
+                        <texture>$INFO[ListItem.Art(thumb)]</texture>
+                        <visible>!String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                    <control type="label">
+                        <left>50</left>
+                        <top>8</top>
+                        <width>176</width>
+                        <height>42</height>
+                        <font>font10</font>
+                        <aligny>center</aligny>
+                        <textcolor>FFD0DCE5</textcolor>
+                        <label>$INFO[ListItem.Label]</label>
+                        <visible>!String.IsEqual(ListItem.Property(active),true) + !String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                    <control type="label">
+                        <left>16</left>
+                        <top>8</top>
+                        <width>204</width>
+                        <height>42</height>
+                        <font>font10</font>
+                        <align>center</align>
+                        <aligny>center</aligny>
+                        <textcolor>FFD0DCE5</textcolor>
+                        <label>$INFO[ListItem.Label]</label>
+                        <visible>!String.IsEqual(ListItem.Property(active),true) + String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                    <control type="label">
+                        <left>50</left>
+                        <top>8</top>
+                        <width>176</width>
+                        <height>42</height>
+                        <font>font10</font>
+                        <aligny>center</aligny>
+                        <textcolor>FF0B111A</textcolor>
+                        <label>[B]$INFO[ListItem.Label][/B]</label>
+                        <visible>String.IsEqual(ListItem.Property(active),true) + !String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                    <control type="label">
+                        <left>16</left>
+                        <top>8</top>
+                        <width>204</width>
+                        <height>42</height>
+                        <font>font10</font>
+                        <align>center</align>
+                        <aligny>center</aligny>
+                        <textcolor>FF0B111A</textcolor>
+                        <label>[B]$INFO[ListItem.Label][/B]</label>
+                        <visible>String.IsEqual(ListItem.Property(active),true) + String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                </itemlayout>
+                <focusedlayout width="248" height="60">
+                    <control type="image">
+                        <left>-2</left>
+                        <top>2</top>
+                        <width>240</width>
+                        <height>54</height>
+                        <texture border="20" colordiffuse="FFFFFFFF">pill.png</texture>
+                        <visible>Control.HasFocus(100)</visible>
+                    </control>
+                    <control type="image">
+                        <left>0</left>
+                        <top>4</top>
+                        <width>236</width>
+                        <height>50</height>
+                        <texture border="20" colordiffuse="FF4FC3F7">pill.png</texture>
+                    </control>
+                    <control type="image">
+                        <left>14</left>
+                        <top>14</top>
+                        <width>30</width>
+                        <height>30</height>
+                        <aspectratio>keep</aspectratio>
+                        <texture>$INFO[ListItem.Art(thumb)]</texture>
+                        <visible>!String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                    <control type="label">
+                        <left>50</left>
+                        <top>8</top>
+                        <width>176</width>
+                        <height>42</height>
+                        <font>font10</font>
+                        <aligny>center</aligny>
+                        <textcolor>FF0B111A</textcolor>
+                        <label>[B]$INFO[ListItem.Label][/B]</label>
+                        <visible>!String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                    <control type="label">
+                        <left>16</left>
+                        <top>8</top>
+                        <width>204</width>
+                        <height>42</height>
+                        <font>font10</font>
+                        <align>center</align>
+                        <aligny>center</aligny>
+                        <textcolor>FF0B111A</textcolor>
+                        <label>[B]$INFO[ListItem.Label][/B]</label>
+                        <visible>String.IsEmpty(ListItem.Art(thumb))</visible>
+                    </control>
+                </focusedlayout>
+            </control>
+
+            <!-- Divider -->
+            <control type="image">
+                <left>36</left>
+                <top>220</top>
+                <width>1408</width>
+                <height>2</height>
+                <texture colordiffuse="22FFFFFF">white.png</texture>
+            </control>
+
+            <!-- Stream List (Vertical List id=200) -->
+            <control type="list" id="200">
+                <left>36</left>
+                <top>234</top>
+                <width>1392</width>
+                <height>612</height>
+                <pagecontrol>201</pagecontrol>
+                <scrolltime>160</scrolltime>
+                <onup>100</onup>
+                <itemlayout width="1392" height="102">
+                    <control type="image">
+                        <left>0</left>
+                        <top>4</top>
+                        <width>1384</width>
+                        <height>92</height>
+                        <texture border="12" colordiffuse="B019202C">row.png</texture>
+                    </control>
+                    <control type="image">
+                        <left>20</left>
+                        <top>20</top>
+                        <width>60</width>
+                        <height>60</height>
+                        <aspectratio>keep</aspectratio>
+                        <texture fallback="DefaultVideo.png">$INFO[ListItem.Art(thumb)]</texture>
+                    </control>
+                    <control type="label">
+                        <left>100</left>
+                        <top>14</top>
+                        <width>1256</width>
+                        <height>38</height>
+                        <font>font12</font>
+                        <textcolor>FFE8EEF2</textcolor>
+                        <label>$INFO[ListItem.Label]</label>
+                    </control>
+                    <control type="label">
+                        <left>100</left>
+                        <top>54</top>
+                        <width>1256</width>
+                        <height>32</height>
+                        <font>font10</font>
+                        <textcolor>FF8FA3B0</textcolor>
+                        <label>$INFO[ListItem.Label2]</label>
+                    </control>
+                </itemlayout>
+                <focusedlayout width="1392" height="102">
+                    <control type="image">
+                        <left>0</left>
+                        <top>4</top>
+                        <width>1384</width>
+                        <height>92</height>
+                        <texture border="12" colordiffuse="FF223144">row.png</texture>
+                    </control>
+                    <!-- Left cyan focus bar -->
+                    <control type="image">
+                        <left>0</left>
+                        <top>14</top>
+                        <width>7</width>
+                        <height>72</height>
+                        <texture colordiffuse="FF4FC3F7">white.png</texture>
+                    </control>
+                    <control type="image">
+                        <left>22</left>
+                        <top>20</top>
+                        <width>60</width>
+                        <height>60</height>
+                        <aspectratio>keep</aspectratio>
+                        <texture fallback="DefaultVideo.png">$INFO[ListItem.Art(thumb)]</texture>
+                    </control>
+                    <control type="label">
+                        <left>102</left>
+                        <top>14</top>
+                        <width>1254</width>
+                        <height>38</height>
+                        <font>font12</font>
+                        <textcolor>FFFFFFFF</textcolor>
+                        <label>$INFO[ListItem.Label]</label>
+                    </control>
+                    <control type="label">
+                        <left>102</left>
+                        <top>54</top>
+                        <width>1254</width>
+                        <height>32</height>
+                        <font>font10</font>
+                        <textcolor>FFB3E5FC</textcolor>
+                        <label>$INFO[ListItem.Label2]</label>
+                    </control>
+                </focusedlayout>
+            </control>
+
+            <!-- Scrollbar -->
+            <control type="scrollbar" id="201">
+                <left>1436</left>
+                <top>238</top>
+                <width>8</width>
+                <height>604</height>
+                <texturesliderbackground colordiffuse="22FFFFFF">white.png</texturesliderbackground>
+                <texturesliderbar colordiffuse="664FC3F7">white.png</texturesliderbar>
+                <texturesliderbarfocus colordiffuse="FF4FC3F7">white.png</texturesliderbarfocus>
+                <orientation>vertical</orientation>
+                <showonepage>false</showonepage>
+                <onleft>200</onleft>
+            </control>
+
+            <!-- Footer Controls Hint -->
+            <control type="label">
+                <left>36</left>
+                <top>858</top>
+                <width>1408</width>
+                <height>34</height>
+                <font>font10</font>
+                <align>center</align>
+                <textcolor>FF78909C</textcolor>
+                <label>← → Alternar addon   •   ↑ ↓ Navegar fontes   •   Enter Reproduzir   •   Voltar Fechar</label>
+            </control>
+        </control>
+    </controls>
+</window>

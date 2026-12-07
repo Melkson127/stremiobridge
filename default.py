@@ -14,7 +14,7 @@ import xbmcgui
 import xbmcplugin
 import xbmcvfs
 
-from resources.lib import stremio, watch_history
+from resources.lib import stream_picker, stremio, watch_history
 
 
 def _setup_wizard():
@@ -77,6 +77,7 @@ def _set_video_info(
     rating=0.0,
     genres=None,
     duration=0,
+    premiered="",
 ):
     """Populate video metadata using Kodi 21 InfoTagVideo when available, with legacy fallback."""
     if hasattr(li, "getVideoInfoTag"):
@@ -87,8 +88,15 @@ def _set_video_info(
             tag.setTvShowTitle(show_title)
         if plot:
             tag.setPlot(plot)
+            if hasattr(tag, "setPlotOutline"):
+                tag.setPlotOutline(plot)
         if year:
             tag.setYear(int(year))
+        if premiered:
+            if hasattr(tag, "setPremiered"):
+                tag.setPremiered(premiered)
+            if hasattr(tag, "setFirstAired"):
+                tag.setFirstAired(premiered)
         if season is not None:
             tag.setSeason(int(season))
         if episode is not None:
@@ -122,8 +130,12 @@ def _set_video_info(
         info["tvshowtitle"] = show_title
     if plot:
         info["plot"] = plot
+        info["plotoutline"] = plot
     if year:
         info["year"] = int(year)
+    if premiered:
+        info["premiered"] = premiered
+        info["aired"] = premiered
     if season is not None:
         info["season"] = int(season)
     if episode is not None:
@@ -395,7 +407,10 @@ def action_continue_watching(params):
         else:
             label = title
 
-        if resume_time > 0 and total_time > 0:
+        if it.get("is_next_episode"):
+            extra_plot = stremio.clean_display_text(it.get("plot") or "")
+            plot = f"Próximo episódio na fila\n\n{extra_plot}".strip()
+        elif resume_time > 0 and total_time > 0:
             plot = f"Continuar de {watch_history.format_duration(resume_time)} / {watch_history.format_duration(total_time)} ({int(round(percent))}%)"
         elif resume_time > 0:
             plot = f"Continuar de {watch_history.format_duration(resume_time)}"
@@ -903,8 +918,8 @@ def action_reset_auto_prefs():
 def action_trailer_speed():
     """Quick visual selector to configure fast & zero-freeze async Home trailers."""
     choices = [
-        ("2", "2", "[B][COLOR FF4FC3F7]Rápido e Fluido (2 segundos - Recomendado)[/COLOR][/B]", "Resolução assíncrona em ~0.3s sem travar a navegação • 720p H.264/AAC"),
-        ("1", "2", "[B]Instantâneo (1 segundo)[/B]", "Inicia após 1s em segundo plano sem travar os menus"),
+        ("1", "2", "[B][COLOR FF4FC3F7]Rápido (1 segundo - Recomendado)[/COLOR][/B]", "Inicia rapidamente após 1s ao parar em um título • 720p H.264/AAC"),
+        ("2", "2", "[B]Suave (2 segundos)[/B]", "Espera 2s antes de iniciar o trailer"),
         ("3", "2", "[B]Equilibrado (3 segundos)[/B]", "Inicia apenas ao parar mais tempo no título"),
         ("1", "1", "[B]Apenas com 1 clique[/B]", "Não inicia automaticamente; menus 100% leves"),
         ("1", "0", "[B][COLOR grey]Desativar trailers na Home[/COLOR][/B]", "Mantém os trailers desligados"),
@@ -998,20 +1013,32 @@ def action_catalog(params):
     cache_key = f"v2|{stremio.normalize_base_url(base_url)}|{media_type}|{catalog_id}"
     metas = watch_history.get_cached_catalog(data_dir, cache_key) if skip == 0 else None
     if metas is None:
-        raw_metas = stremio.get_catalog(base_url, media_type, catalog_id, skip=skip, timeout=timeout)
-        meta_cache = watch_history.load_meta_cache(data_dir)
-        metas = stremio.enrich_catalog_metas(
-            raw_metas,
-            media_type,
-            cache_get=meta_cache.get,
-            cache_save=lambda entries: watch_history.save_meta_cache_entries(data_dir, entries),
-            timeout=min(5, timeout),
-        )
-        if skip == 0 and metas:
-            try:
-                watch_history.save_cached_catalog(data_dir, cache_key, metas)
-            except Exception:
-                pass
+        try:
+            raw_metas = stremio.get_catalog(base_url, media_type, catalog_id, skip=skip, timeout=timeout)
+        except Exception as exc:
+            xbmc.log(
+                f"[plugin.video.stremiobridge] Catalog fetch failed ({base_url}/{media_type}/{catalog_id}): {exc}",
+                xbmc.LOGWARNING,
+            )
+            metas = watch_history.get_cached_catalog(data_dir, cache_key, allow_stale=True) if skip == 0 else None
+            if metas is None:
+                xbmcplugin.setContent(HANDLE, "movies" if media_type == "movie" else "tvshows")
+                xbmcplugin.endOfDirectory(HANDLE, succeeded=True)
+                return
+        else:
+            meta_cache = watch_history.load_meta_cache(data_dir)
+            metas = stremio.enrich_catalog_metas(
+                raw_metas,
+                media_type,
+                cache_get=meta_cache.get,
+                cache_save=lambda entries: watch_history.save_meta_cache_entries(data_dir, entries),
+                timeout=min(5, timeout),
+            )
+            if skip == 0 and metas:
+                try:
+                    watch_history.save_cached_catalog(data_dir, cache_key, metas)
+                except Exception:
+                    pass
     xbmcplugin.setContent(HANDLE, "movies" if media_type == "movie" else "tvshows")
 
     for meta in metas:
@@ -1072,64 +1099,260 @@ def action_catalog(params):
                 showname=title,
                 logo=poster,
                 bg=bg,
+                clearlogo=clearlogo,
             )
             xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+
+    # Pagination: offer next page when catalog returned a full page of items
+    if metas and len(metas) >= 20:
+        next_skip = skip + len(metas)
+        next_li = xbmcgui.ListItem(f"[B][COLOR FF4FC3F7]Próxima página →[/COLOR][/B]  [COLOR grey](a partir do item {next_skip + 1})[/COLOR]")
+        _set_video_info(
+            next_li,
+            title="Próxima página",
+            plot="Carregar mais títulos deste catálogo.",
+        )
+        _apply_addon_art(next_li, logo=fallback_logo, background=fallback_bg, fallback_icon="DefaultFolder.png")
+        next_url = _plugin_url(
+            action="catalog",
+            base_url=base_url,
+            type=media_type,
+            id=catalog_id,
+            skip=next_skip,
+            logo=fallback_logo,
+            bg=fallback_bg,
+        )
+        xbmcplugin.addDirectoryItem(HANDLE, next_url, next_li, isFolder=True)
 
     xbmcplugin.endOfDirectory(HANDLE)
 
 
-def action_series(params):
-    timeout = int(float(ADDON.getSetting("request_timeout") or 10))
-    base_url = params.get("base_url", "")
-    series_id = params.get("id", "")
-    fallback_logo = params.get("logo", "")
-    fallback_bg = params.get("bg", "")
-    meta = stremio.get_meta(base_url, "series", series_id, timeout=timeout)
+def _format_aired_date(raw_val):
+    match = re.search(r"(\d{4}-\d{2}-\d{2})", str(raw_val or ""))
+    return match.group(1) if match else ""
+
+
+def _render_episodes_directory(meta, base_url, series_id, season_num, episodes, fallback_poster="", fallback_bg="", fallback_clearlogo=""):
+    """Render episodes as rich 16:9 preview cards (FlixScape) with scene stills, synopses, and resume bars."""
     xbmcplugin.setContent(HANDLE, "episodes")
+    if hasattr(xbmcplugin, "setPluginCategory"):
+        xbmcplugin.setPluginCategory(HANDLE, f"Season {season_num}")
 
-    show_title = stremio.clean_display_text(meta.get("name") or params.get("showname") or "")
-    series_bg = meta.get("background") or fallback_bg
-    series_poster = meta.get("poster") or fallback_logo
+    show_title = stremio.clean_display_text(meta.get("name") or "")
+    series_plot = stremio.clean_display_text(meta.get("description") or "")
+    series_bg = (meta.get("background") or "").strip() or fallback_bg
+    series_poster = (meta.get("poster") or "").strip() or fallback_poster
+    series_logo = (meta.get("logo") or "").strip() or fallback_clearlogo
+    series_genres = stremio.translate_genres(meta.get("genres") or [])
+    series_duration = stremio.parse_runtime_seconds(meta.get("runtime"))
+    series_rating = meta.get("imdbRating") or 0.0
+    series_year = _parse_year(meta.get("releaseInfo") or meta.get("year"))
+    data_dir = _get_data_dir()
 
-    for ep in meta.get("videos") or []:
-        season = _safe_int(ep.get("season"), 1)
-        episode = _safe_int(ep.get("episode"), 1)
-        ep_title = stremio.clean_display_text(ep.get("title") or ep.get("name") or f"S{season:02d}E{episode:02d}")
-        label = f"{season}x{episode:02d} - {ep_title}"
+    for ep in episodes:
+        s_num = _safe_int(ep.get("_season", ep.get("season")), season_num)
+        e_num = _safe_int(ep.get("_episode", ep.get("episode") if ep.get("episode") is not None else ep.get("number")), 1)
+        ep_title = stremio.clean_display_text(ep.get("title") or ep.get("name") or f"Episódio {e_num}")
+        ep_plot = stremio.clean_display_text(ep.get("overview") or ep.get("description") or series_plot)
+        aired = _format_aired_date(ep.get("released") or ep.get("firstAired"))
+        ep_year = _parse_year(aired) or series_year
+        ep_rating = ep.get("rating") or series_rating
+        try:
+            if float(ep_rating or 0) <= 0:
+                ep_rating = series_rating
+        except (TypeError, ValueError):
+            ep_rating = series_rating
+
+        item_key = watch_history.make_key("series", series_id, s_num, e_num)
+        existing = watch_history.get_item(data_dir, item_key) or {}
+        resume_time = _safe_int(existing.get("resume_time"), 0)
+        total_time = _safe_int(existing.get("total_time"), 0)
+
+        label = f"{s_num}x{e_num:02d} • {ep_title}"
         li = xbmcgui.ListItem(label)
         li.setProperty("IsPlayable", "true")
         _set_video_info(
             li,
             title=ep_title,
             show_title=show_title,
-            plot=stremio.clean_display_text(ep.get("overview") or ""),
-            season=season,
-            episode=episode,
+            plot=ep_plot or f"{show_title} • Temporada {s_num}, Episódio {e_num}",
+            year=ep_year,
+            season=s_num,
+            episode=e_num,
             media_type="episode",
+            imdb_id=series_id if str(series_id).startswith("tt") else "",
+            rating=ep_rating,
+            genres=series_genres or None,
+            duration=series_duration,
+            premiered=aired,
+            resume_time=resume_time,
+            total_time=total_time,
         )
+
+        # Populate 16:9 episode preview still across thumb/landscape/fanart so Nimbus FlixScape cards shine
+        ep_thumb = (ep.get("thumbnail") or "").strip() or series_bg or series_poster
         art = {}
-        thumb = ep.get("thumbnail") or series_poster
-        if thumb:
-            art["thumb"] = thumb
-            art["icon"] = thumb
+        if ep_thumb:
+            art["thumb"] = ep_thumb
+            art["icon"] = ep_thumb
+            art["landscape"] = ep_thumb
+            art["fanart"] = ep_thumb
         if series_bg:
-            art["fanart"] = series_bg
+            art["tvshow.fanart"] = series_bg
+        if series_poster:
+            art["poster"] = series_poster
+            art["tvshow.poster"] = series_poster
+        if series_logo:
+            art["clearlogo"] = series_logo
+            art["tvshow.clearlogo"] = series_logo
         if art:
             li.setArt(art)
+
         url = _plugin_url(
             action="play",
             type="series",
             imdb=series_id,
-            season=season,
-            episode=episode,
+            season=s_num,
+            episode=e_num,
             title=ep_title,
             showname=show_title,
-            poster=thumb,
-            fanart=series_bg,
+            year=ep_year or "",
+            poster=series_poster or ep_thumb,
+            fanart=ep_thumb or series_bg,
+            base_url=base_url,
         )
         xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=False)
 
     xbmcplugin.endOfDirectory(HANDLE)
+
+
+def action_series(params):
+    """Display series grouped into rich Season cards (Flix), or episodes directly for single-season shows."""
+    timeout = int(float(ADDON.getSetting("request_timeout") or 10))
+    base_url = params.get("base_url", "")
+    series_id = params.get("id", "")
+    fallback_logo = params.get("logo", "")
+    fallback_bg = params.get("bg", "")
+    fallback_clearlogo = params.get("clearlogo", "")
+
+    meta = stremio.get_series_meta_enriched(base_url, series_id, timeout=timeout)
+    if not meta.get("name") and params.get("showname"):
+        meta["name"] = params["showname"]
+
+    seasons = stremio.group_series_seasons(meta)
+    if len(seasons) == 1:
+        s_num, eps = seasons[0]
+        _render_episodes_directory(
+            meta, base_url, series_id, s_num, eps,
+            fallback_poster=fallback_logo, fallback_bg=fallback_bg, fallback_clearlogo=fallback_clearlogo,
+        )
+        return
+
+    show_title = stremio.clean_display_text(meta.get("name") or params.get("showname") or "")
+    series_plot = stremio.clean_display_text(meta.get("description") or "")
+    series_bg = (meta.get("background") or "").strip() or fallback_bg
+    series_poster = (meta.get("poster") or "").strip() or fallback_logo
+    series_logo = (meta.get("logo") or "").strip() or fallback_clearlogo
+    series_genres = stremio.translate_genres(meta.get("genres") or [])
+    series_rating = meta.get("imdbRating") or 0.0
+    series_year = _parse_year(meta.get("releaseInfo") or meta.get("year"))
+    trailer_url = stremio.extract_youtube_trailer_url(meta)
+
+    xbmcplugin.setContent(HANDLE, "seasons")
+    if hasattr(xbmcplugin, "setPluginCategory"):
+        xbmcplugin.setPluginCategory(HANDLE, show_title)
+
+    for s_num, eps in seasons:
+        season_label = "Especiais" if s_num == 0 else f"Temporada {s_num}"
+        first_ep = eps[0] if eps else {}
+        first_aired = _format_aired_date(first_ep.get("released") or first_ep.get("firstAired"))
+        season_year = _parse_year(first_aired) or series_year
+        first_ep_title = stremio.clean_display_text(first_ep.get("title") or first_ep.get("name") or "")
+        first_ep_thumb = (first_ep.get("thumbnail") or "").strip()
+
+        ep_word = "episódio" if len(eps) == 1 else "episódios"
+        plot_parts = [f"{season_label} • {len(eps)} {ep_word}"]
+        if first_ep_title:
+            plot_parts.append(f"Primeiro episódio: {s_num}x{first_ep.get('_episode', 1):02d} - {first_ep_title}")
+        if series_plot:
+            plot_parts.append(series_plot)
+        season_plot = "\n\n".join(plot_parts)
+
+        li = xbmcgui.ListItem(season_label)
+        if hasattr(li, "setProperty"):
+            li.setProperty("TotalEpisodes", str(len(eps)))
+            li.setProperty("UnWatchedEpisodes", str(len(eps)))
+        _set_video_info(
+            li,
+            title=season_label,
+            show_title=show_title,
+            plot=season_plot,
+            year=season_year,
+            season=s_num,
+            media_type="season",
+            imdb_id=series_id if str(series_id).startswith("tt") else "",
+            trailer=trailer_url,
+            rating=series_rating,
+            genres=series_genres or None,
+            premiered=first_aired,
+        )
+
+        art = {}
+        hero_img = first_ep_thumb or series_bg or series_poster
+        if series_poster:
+            art["poster"] = series_poster
+            art["tvshow.poster"] = series_poster
+            art["thumb"] = series_poster
+            art["icon"] = series_poster
+        elif hero_img:
+            art["thumb"] = hero_img
+            art["icon"] = hero_img
+        if hero_img:
+            art["fanart"] = hero_img
+            art["landscape"] = hero_img
+        if series_bg:
+            art["tvshow.fanart"] = series_bg
+        if series_logo:
+            art["clearlogo"] = series_logo
+            art["tvshow.clearlogo"] = series_logo
+        if art:
+            li.setArt(art)
+
+        url = _plugin_url(
+            action="season",
+            base_url=base_url,
+            id=series_id,
+            season=s_num,
+            showname=show_title,
+            logo=series_poster,
+            bg=series_bg,
+            clearlogo=series_logo,
+        )
+        xbmcplugin.addDirectoryItem(HANDLE, url, li, isFolder=True)
+
+    xbmcplugin.endOfDirectory(HANDLE)
+
+
+def action_season(params):
+    """Display all episodes of a chosen season as 16:9 preview cards with synopses."""
+    timeout = int(float(ADDON.getSetting("request_timeout") or 10))
+    base_url = params.get("base_url", "")
+    series_id = params.get("id", "")
+    season_num = _safe_int(params.get("season"), 1)
+    fallback_logo = params.get("logo", "")
+    fallback_bg = params.get("bg", "")
+    fallback_clearlogo = params.get("clearlogo", "")
+
+    meta = stremio.get_series_meta_enriched(base_url, series_id, timeout=timeout)
+    if not meta.get("name") and params.get("showname"):
+        meta["name"] = params["showname"]
+
+    seasons = dict(stremio.group_series_seasons(meta))
+    episodes = seasons.get(season_num) or []
+    _render_episodes_directory(
+        meta, base_url, series_id, season_num, episodes,
+        fallback_poster=fallback_logo, fallback_bg=fallback_bg, fallback_clearlogo=fallback_clearlogo,
+    )
 
 
 def _resolve_failure():
@@ -1156,25 +1379,21 @@ def _close_progress_dialog(dlg):
             pass
 
 
-def _select_stream_dialog(streams, title=""):
-    """Show a rich two-line Kodi selection dialog with quality/audio badges and addon logos."""
-    heading = f"Fontes disponíveis ({len(streams)}) • {title}" if title else f"Selecionar fonte ({len(streams)})"
-    dialog_items = []
-    for st in streams:
-        label1 = st.get("display_label") or st.get("label") or "Stream"
-        label2 = st.get("display_label2") or st.get("addon") or ""
-        try:
-            item = xbmcgui.ListItem(label=label1, label2=label2)
-        except TypeError:
-            item = xbmcgui.ListItem(label1)
-        _apply_addon_art(item, logo=st.get("logo") or "", fallback_icon="DefaultVideo.png")
-        dialog_items.append(item)
-
-    dlg = xbmcgui.Dialog()
+def _select_stream_dialog(streams, title="", poster="", fanart="", initial_addon=""):
+    """Open custom StreamPicker modal with addon filter badges (falls back to Dialog.select if unavailable)."""
+    addon_path = ""
     try:
-        return dlg.select(heading, dialog_items, useDetails=True)
-    except TypeError:
-        return dlg.select(heading, [st["label"] for st in streams])
+        addon_path = ADDON.getAddonInfo("path") or ""
+    except Exception:
+        addon_path = ""
+    return stream_picker.pick_stream(
+        streams,
+        title=title,
+        poster=poster,
+        fanart=fanart,
+        addon_path=addon_path,
+        initial_addon=initial_addon,
+    )
 
 
 def _stop_nimbus_trailer():
@@ -1305,18 +1524,31 @@ def action_play(params):
             pdiag = None
 
             auto_enabled, pref_addon, pref_quality, pref_lang = _get_auto_select_prefs()
+            force_list = params.get("force_list") in ("1", "true", "yes")
+            exclude_url = (params.get("exclude_url") or "").strip()
+            exclude_urls_raw = (params.get("exclude_urls") or "").strip()
+            retry_count = _safe_int(params.get("retry_count"), 0)
             probe_timeout = min(8, max(5, timeout))
             chosen = None
             probe_info = None
             failed_urls = set()
+            if exclude_url:
+                failed_urls.add(exclude_url)
+            if exclude_urls_raw:
+                for u in exclude_urls_raw.split("||"):
+                    if u.strip():
+                        failed_urls.add(u.strip())
 
-            if auto_enabled:
-                matched = stremio.filter_preferred_streams(
-                    streams,
-                    preferred_addon=pref_addon,
-                    preferred_quality=pref_quality,
-                    preferred_language=pref_lang,
-                )
+            if auto_enabled and not force_list:
+                matched = [
+                    st for st in stremio.filter_preferred_streams(
+                        streams,
+                        preferred_addon=pref_addon,
+                        preferred_quality=pref_quality,
+                        preferred_language=pref_lang,
+                    )
+                    if st["url"] not in failed_urls
+                ]
                 criteria_text = _format_auto_select_criteria(pref_addon, pref_quality, pref_lang)
 
                 if matched:
@@ -1374,6 +1606,7 @@ def action_play(params):
 
             # Manual selection (also acts as automatic fallback whenever auto-selection fails or finds no match)
             if chosen is None:
+                active_addon_filter = ""
                 while True:
                     picker_streams = []
                     for st in streams:
@@ -1384,7 +1617,13 @@ def action_play(params):
                         else:
                             picker_streams.append(st)
 
-                    idx = _select_stream_dialog(picker_streams, title=display_name)
+                    idx, active_addon_filter = _select_stream_dialog(
+                        picker_streams,
+                        title=display_name,
+                        poster=poster,
+                        fanart=fanart,
+                        initial_addon=active_addon_filter,
+                    )
                     if idx < 0:
                         _resolve_failure()
                         return
@@ -1437,7 +1676,11 @@ def action_play(params):
             "poster": poster or chosen.get("logo") or "",
             "fanart": fanart,
             "year": year,
+            "base_url": (params.get("base_url") or "").strip(),
             "stream_url": final_url,
+            "source_url": chosen["url"],
+            "exclude_urls": sorted(failed_urls),
+            "retry_count": retry_count,
             "resume_time": resume_time,
         },
     )
@@ -1563,6 +1806,8 @@ def main():
         action_catalog(params)
     elif action == "series":
         action_series(params)
+    elif action == "season":
+        action_season(params)
     elif action == "play":
         action_play(params)
     elif action == "sync_stremio":

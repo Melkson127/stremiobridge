@@ -104,6 +104,8 @@ def probe_stream_url(kodi_url, timeout=8):
 
     headers = {
         "User-Agent": extra_headers.get("User-Agent") or "Kodi/21.3",
+        "Accept": "*/*",
+        "Connection": "close",
         "Range": "bytes=0-1023",
     }
     for k, v in extra_headers.items():
@@ -249,6 +251,138 @@ def get_meta(base_url, media_type, item_id, timeout=10):
     url = f"{base}/meta/{quote(media_type)}/{quote(item_id, safe=':')}.json"
     data = _http_json(url, timeout=timeout)
     return data.get("meta", {})
+
+
+def get_series_meta_enriched(base_url, series_id, timeout=10):
+    """Fetch series metadata from addon and enrich missing artwork/episodes/synopses from Cinemeta."""
+    meta = {}
+    if base_url:
+        try:
+            meta = get_meta(base_url, "series", series_id, timeout=timeout) or {}
+        except Exception:
+            meta = {}
+
+    clean_id = str(series_id or "").strip()
+    need_cm = clean_id.startswith("tt") and (
+        not meta.get("videos")
+        or not meta.get("background")
+        or not meta.get("logo")
+        or not meta.get("description")
+    )
+    if need_cm:
+        try:
+            cm_meta = get_meta(CINEMETA_BASE, "series", clean_id, timeout=min(6, timeout)) or {}
+        except Exception:
+            cm_meta = {}
+        if cm_meta:
+            merged = dict(cm_meta)
+            for key, val in meta.items():
+                if val:
+                    merged[key] = val
+            # Merge episode thumbnails/overviews if addon returned sparse videos
+            if meta.get("videos") and cm_meta.get("videos"):
+                cm_by_se = {}
+                for ep in cm_meta["videos"]:
+                    s = ep.get("season")
+                    e = ep.get("episode") if ep.get("episode") is not None else ep.get("number")
+                    if s is not None and e is not None:
+                        cm_by_se[(int(s), int(e))] = ep
+                enriched_vids = []
+                for ep in meta["videos"]:
+                    ep_copy = dict(ep)
+                    s = ep_copy.get("season")
+                    e = ep_copy.get("episode") if ep_copy.get("episode") is not None else ep_copy.get("number")
+                    if s is not None and e is not None:
+                        cm_ep = cm_by_se.get((int(s), int(e))) or {}
+                        for fld in ("thumbnail", "overview", "description", "released", "firstAired", "title", "name"):
+                            if not ep_copy.get(fld) and cm_ep.get(fld):
+                                ep_copy[fld] = cm_ep[fld]
+                    enriched_vids.append(ep_copy)
+                merged["videos"] = enriched_vids
+            meta = merged
+    return meta
+
+
+def group_series_seasons(meta):
+    """Group a series meta's videos list into ordered (season_num, episodes) tuples (Specials/0 last)."""
+    buckets = {}
+    for ep in (meta or {}).get("videos") or []:
+        if not isinstance(ep, dict):
+            continue
+        raw_s = ep.get("season")
+        raw_e = ep.get("episode") if ep.get("episode") is not None else ep.get("number")
+        try:
+            s_num = int(raw_s) if raw_s is not None else 1
+        except (TypeError, ValueError):
+            s_num = 1
+        try:
+            e_num = int(raw_e) if raw_e is not None else 1
+        except (TypeError, ValueError):
+            e_num = 1
+        item = dict(ep)
+        item["_season"] = s_num
+        item["_episode"] = e_num
+        buckets.setdefault(s_num, []).append(item)
+
+    ordered = []
+    for s_num in sorted(buckets.keys(), key=lambda s: (1 if s == 0 else 0, s)):
+        eps = sorted(buckets[s_num], key=lambda x: x["_episode"])
+        ordered.append((s_num, eps))
+    return ordered
+
+
+def find_next_episode(series_id, current_season, current_episode, base_url="", timeout=6):
+    """Find the next regular episode after (current_season, current_episode), or None."""
+    try:
+        cur_s = int(current_season)
+        cur_e = int(current_episode)
+    except (TypeError, ValueError):
+        return None
+
+    meta = get_series_meta_enriched(base_url, series_id, timeout=timeout)
+    if not meta:
+        return None
+    seasons = [(s, eps) for s, eps in group_series_seasons(meta) if s > 0]
+    flat = []
+    for s_num, eps in seasons:
+        for ep in eps:
+            flat.append((s_num, ep["_episode"], ep))
+
+    next_ep = None
+    for idx, (s_num, e_num, _) in enumerate(flat):
+        if s_num == cur_s and e_num == cur_e:
+            if idx + 1 < len(flat):
+                next_ep = flat[idx + 1]
+            break
+        if (s_num, e_num) > (cur_s, cur_e):
+            next_ep = (s_num, e_num, flat[idx][2])
+            break
+
+    if not next_ep:
+        return None
+
+    ns, ne, ep = next_ep
+    show_title = clean_display_text(meta.get("name") or "")
+    ep_title = clean_display_text(ep.get("title") or ep.get("name") or f"S{ns:02d}E{ne:02d}")
+    ep_plot = clean_display_text(ep.get("overview") or ep.get("description") or "")
+    thumb = (ep.get("thumbnail") or "").strip()
+    poster = (meta.get("poster") or "").strip()
+    bg = (meta.get("background") or "").strip()
+    logo = (meta.get("logo") or "").strip()
+    return {
+        "imdb": str(series_id).strip(),
+        "show_title": show_title,
+        "season": ns,
+        "episode": ne,
+        "title": ep_title,
+        "plot": ep_plot,
+        "thumb": thumb or bg or poster,
+        "poster": poster or thumb,
+        "fanart": thumb or bg,
+        "clearlogo": logo,
+        "year": str(meta.get("releaseInfo") or meta.get("year") or ""),
+        "base_url": base_url or "",
+    }
 
 
 def extract_youtube_trailer_url(meta):

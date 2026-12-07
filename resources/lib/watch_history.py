@@ -15,7 +15,7 @@ MAX_CACHED_CATALOGS = 24
 MAX_CACHED_METAS = 400
 COMPLETE_PERCENT_THRESHOLD = 90.0
 DEFAULT_MANIFEST_TTL = 1800  # 30 minutes
-DEFAULT_CATALOG_TTL = 600  # 10 minutes
+DEFAULT_CATALOG_TTL = 3600  # 1 hour
 DEFAULT_META_TTL = 604800  # 7 days
 
 
@@ -98,6 +98,8 @@ def set_pending_playback(data_dir, item):
         "resume_time": int(item.get("resume_time", existing.get("resume_time", 0)) or 0),
         "total_time": int(item.get("total_time", existing.get("total_time", 0)) or 0),
         "percent": float(item.get("percent", existing.get("percent", 0.0)) or 0.0),
+        "base_url": item.get("base_url") or existing.get("base_url") or "",
+        "is_next_episode": False,
         "updated_at": now,
     }
 
@@ -108,6 +110,40 @@ def set_pending_playback(data_dir, item):
     pending["stream_url"] = item.get("stream_url") or ""
     pending["started_at"] = now
     _write_json(os.path.join(data_dir, PENDING_FILENAME), pending)
+    return record
+
+
+def queue_next_episode(data_dir, next_ep):
+    """Insert an upcoming episode into Continue Watching so the user can resume seamlessly."""
+    if not next_ep or not next_ep.get("imdb"):
+        return None
+    season = next_ep.get("season")
+    episode = next_ep.get("episode")
+    key = make_key("series", next_ep["imdb"], season, episode)
+    history = _load_history(data_dir)
+    record = {
+        "key": key,
+        "media_type": "series",
+        "imdb": str(next_ep["imdb"]).strip(),
+        "season": int(season) if season is not None else 1,
+        "episode": int(episode) if episode is not None else 1,
+        "title": next_ep.get("title") or f"S{int(season or 1):02d}E{int(episode or 1):02d}",
+        "show_title": next_ep.get("show_title") or "",
+        "plot": next_ep.get("plot") or "",
+        "poster": next_ep.get("poster") or next_ep.get("thumb") or "",
+        "fanart": next_ep.get("fanart") or next_ep.get("thumb") or "",
+        "thumb": next_ep.get("thumb") or "",
+        "clearlogo": next_ep.get("clearlogo") or "",
+        "year": next_ep.get("year") or 0,
+        "base_url": next_ep.get("base_url") or "",
+        "resume_time": 0,
+        "total_time": 0,
+        "percent": 0.0,
+        "is_next_episode": True,
+        "updated_at": time.time(),
+    }
+    history[key] = record
+    _save_history(data_dir, history)
     return record
 
 
@@ -221,12 +257,12 @@ def invalidate_manifest_cache(data_dir, manifest_url=None):
 
 # --- Catalog Disk Cache ---
 
-def get_cached_catalog(data_dir, cache_key, ttl=DEFAULT_CATALOG_TTL):
+def get_cached_catalog(data_dir, cache_key, ttl=DEFAULT_CATALOG_TTL, allow_stale=False):
     cache = _read_json(os.path.join(data_dir, CATALOG_CACHE_FILENAME), {})
     entry = cache.get(cache_key)
     if not entry:
         return None
-    if time.time() - float(entry.get("ts") or 0) > ttl:
+    if not allow_stale and time.time() - float(entry.get("ts") or 0) > ttl:
         return None
     metas = entry.get("metas")
     return metas if isinstance(metas, list) else None

@@ -16,7 +16,7 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from resources.lib import setup_wizard, stremio, trailer_resolver, watch_history
+from resources.lib import setup_wizard, stream_picker, stremio, trailer_resolver, watch_history
 
 
 class _MockStremioHandler(http.server.BaseHTTPRequestHandler):
@@ -230,6 +230,31 @@ class StremioClientTests(unittest.TestCase):
         res_none = stremio.filter_preferred_streams(sample, "FenixFlix", "4k", "legendado")
         self.assertEqual(res_none, [])
 
+    def test_group_series_seasons_and_find_next_episode(self):
+        sample_meta = {
+            "name": "Serie Teste",
+            "poster": "https://img/poster.jpg",
+            "background": "https://img/bg.jpg",
+            "logo": "https://img/logo.png",
+            "releaseInfo": "2024",
+            "videos": [
+                {"season": 0, "episode": 1, "name": "Making Of"},
+                {"season": 2, "episode": 1, "name": "S2 Start", "thumbnail": "https://img/s2e1.jpg", "overview": "Plot S2E1"},
+                {"season": 1, "episode": 2, "name": "Ep Two", "thumbnail": "https://img/s1e2.jpg", "overview": "Plot S1E2"},
+                {"season": 1, "episode": 1, "name": "Pilot", "thumbnail": "https://img/s1e1.jpg", "overview": "Plot S1E1"},
+            ],
+        }
+        grouped = stremio.group_series_seasons(sample_meta)
+        self.assertEqual([s for s, _ in grouped], [1, 2, 0])
+        self.assertEqual([e["_episode"] for e in grouped[0][1]], [1, 2])
+
+        with patch.object(stremio, "get_series_meta_enriched", return_value=sample_meta):
+            nxt1 = stremio.find_next_episode("tt9999999", 1, 1)
+            self.assertEqual((nxt1["season"], nxt1["episode"], nxt1["title"]), (1, 2, "Ep Two"))
+            nxt2 = stremio.find_next_episode("tt9999999", 1, 2)
+            self.assertEqual((nxt2["season"], nxt2["episode"], nxt2["title"]), (2, 1, "S2 Start"))
+            self.assertIsNone(stremio.find_next_episode("tt9999999", 2, 1))
+
 
 class SetupWizardTests(unittest.TestCase):
     def test_ensure_nimbus_youtube_and_configure_files(self):
@@ -277,11 +302,11 @@ class SetupWizardTests(unittest.TestCase):
             self.assertIn('<setting id="kodion.setup_wizard.forced_runs">2000000000</setting>', yt_xml)
             self.assertIn('<setting id="youtube.language">pt</setting>', yt_xml)
             self.assertIn('<setting id="youtube.region">BR</setting>', yt_xml)
-            self.assertIn('<setting id="kodion.mpd.videos">true</setting>', yt_xml)
+            self.assertIn('<setting id="kodion.mpd.videos">false</setting>', yt_xml)
             self.assertIn('<setting id="kodion.video.quality.isa">true</setting>', yt_xml)
-            self.assertIn('<setting id="kodion.mpd.stream.select">1</setting>', yt_xml)
-            self.assertIn('<setting id="kodion.mpd.quality.selection">3</setting>', yt_xml)
-            self.assertIn('<setting id="kodion.mpd.stream.features">avc1,mp4a,filter</setting>', yt_xml)
+            self.assertIn('<setting id="kodion.video.stream.select">1</setting>', yt_xml)
+            self.assertIn('<setting id="kodion.video.quality">3</setting>', yt_xml)
+            self.assertIn('<setting id="youtube.http.stream_redirect">false</setting>', yt_xml)
 
             player_path = setup_wizard.configure_tmdb_helper(userdata_dir)
             self.assertTrue(os.path.isfile(player_path))
@@ -296,8 +321,28 @@ class SetupWizardTests(unittest.TestCase):
                 tmdb_xml = fh.read()
             self.assertIn('<setting id="language">48</setting>', tmdb_xml)
             self.assertIn('<setting id="default_player_movies">stremiobridge.json play_movie</setting>', tmdb_xml)
+            self.assertIn('<setting id="artwork_quality">2</setting>', tmdb_xml)
+            self.assertIn('<setting id="use_mem_cache">true</setting>', tmdb_xml)
+            self.assertIn('<setting id="widget_fanarttv_lookup">false</setting>', tmdb_xml)
 
-            # Create a dummy Timers.xml and configured addon manifest to test Timers patch & dynamic Home widgets
+            adv_path = setup_wizard.configure_kodi_performance(userdata_dir)
+            self.assertTrue(os.path.isfile(adv_path))
+            with open(adv_path, "r", encoding="utf-8") as fh:
+                adv_xml = fh.read()
+            self.assertIn("<algorithmdirtyregions>3</algorithmdirtyregions>", adv_xml)
+            self.assertIn("<fanartres>720</fanartres>", adv_xml)
+
+            # Create a dummy Includes_Animations.xml to verify GlowPulse + slide optimization
+            anim_path = os.path.join(addons_dir, "skin.nimbus", "xml", "Includes_Animations.xml")
+            with open(anim_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '<includes><include name="GlowPulse">'
+                    '<animation type="Conditional" condition="true" pulse="true">'
+                    '<effect type="zoom" time="1733" start="97" end="100"/></animation></include>'
+                    '<animation effect="slide" end="0,-184" time="500"/></includes>'
+                )
+
+            # Create a dummy Timers.xml, Includes.xml, and configured addon manifest to test trailer patches & dynamic Home widgets
             timers_path = os.path.join(addons_dir, "skin.nimbus", "xml", "Timers.xml")
             with open(timers_path, "w", encoding="utf-8") as fh:
                 fh.write(
@@ -305,6 +350,15 @@ class SetupWizardTests(unittest.TestCase):
                     '<onstop condition="!String.IsEmpty(ListItem.IMDBNumber) + String.StartsWith(ListItem.IMDBNumber,tt) + [ControlGroup(2000).HasFocus]">Skin.SetString(TrailerPlaying, true)</onstop>'
                     '<onstop condition="!String.IsEmpty(ListItem.IMDBNumber) + String.StartsWith(ListItem.IMDBNumber,tt) + [ControlGroup(2000).HasFocus]">$VAR[AutoplayTrailerSource]</onstop>'
                     '</timer></timers>'
+                )
+            includes_path = os.path.join(addons_dir, "skin.nimbus", "xml", "Includes.xml")
+            with open(includes_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    '<includes><include name="HomeTrailerControl"><control type="button">'
+                    '<onfocus condition="!Player.HasMedia + String.IsEqual(Skin.String(trailerSetting),2) '
+                    '+ String.IsEmpty(Skin.String(TrailerPlaying))">Skin.TimerStart(autoplay_trailer_timer)</onfocus>'
+                    '<onunfocus condition="!String.IsEmpty(Skin.String(TrailerPlaying))">Skin.Reset(TrailerPlaying)</onunfocus>'
+                    '</control></include></includes>'
                 )
 
             sb_data = os.path.join(userdata_dir, "addon_data", "plugin.video.stremiobridge")
@@ -339,12 +393,20 @@ class SetupWizardTests(unittest.TestCase):
             ):
                 self.assertTrue(os.path.isfile(os.path.join(addons_dir, "skin.nimbus", "xml", fname)))
 
-            # Verify Timers.xml got upgraded for TV series (no IMDBNumber blocker) + async SetProperty dispatch
+            # Verify Timers.xml + Includes.xml patches (TV series fix, StreamPicker guard, async direct-HTTPS trigger)
             with open(timers_path, "r", encoding="utf-8") as fh:
                 patched_timers = fh.read()
             self.assertIn("!String.IsEmpty(ListItem.Trailer) + !Player.HasMedia", patched_timers)
+            self.assertIn("!Window.IsVisible(StreamPicker.xml)", patched_timers)
             self.assertIn("SetProperty(stremiobridge.trailer_req,$INFO[ListItem.Trailer],Home)", patched_timers)
             self.assertNotIn("ListItem.IMDBNumber", patched_timers)
+            with open(includes_path, "r", encoding="utf-8") as fh:
+                patched_includes = fh.read()
+            self.assertIn(
+                '<onfocus condition="String.IsEqual(Skin.String(trailerSetting),2)">Skin.TimerStart(autoplay_trailer_timer)</onfocus>',
+                patched_includes,
+            )
+            self.assertIn("<onunfocus>ClearProperty(stremiobridge.trailer_req,Home)</onunfocus>", patched_includes)
 
             # Verify unified Home widget XML includes dynamic FenixFlix catalogs (and skipped search-only)
             with open(os.path.join(addons_dir, "skin.nimbus", "xml", "script-nimbus-widget_movies.xml"), "r", encoding="utf-8") as fh:
@@ -356,8 +418,15 @@ class SetupWizardTests(unittest.TestCase):
             nimbus_settings = os.path.join(userdata_dir, "addon_data", "skin.nimbus", "settings.xml")
             with open(nimbus_settings, "r", encoding="utf-8") as fh:
                 nimbus_xml = fh.read()
-            self.assertIn('<setting id="tmdbhelper.service" type="bool">true</setting>', nimbus_xml)
+            self.assertIn('<setting id="tmdbhelper.service" type="bool">false</setting>', nimbus_xml)
+            self.assertIn('<setting id="disable.persistentartwork" type="bool">true</setting>', nimbus_xml)
+            self.assertIn('<setting id="homemenunoweatherbutton" type="bool">true</setting>', nimbus_xml)
             self.assertIn('<setting id="firsttimerun" type="bool">true</setting>', nimbus_xml)
+
+            with open(anim_path, "r", encoding="utf-8") as fh:
+                patched_anim = fh.read()
+            self.assertIn('condition="false" pulse="true"', patched_anim)
+            self.assertIn('time="220"', patched_anim)
             self.assertIn('<setting id="homemenunocustom1button" type="bool">false</setting>', nimbus_xml)
             self.assertIn('<setting id="homemenunocustom2button" type="bool">false</setting>', nimbus_xml)
             self.assertIn('<setting id="menumovielabel" type="string">Home</setting>', nimbus_xml)
@@ -366,7 +435,11 @@ class SetupWizardTests(unittest.TestCase):
             self.assertIn('<setting id="menucustom2label" type="string">Continuar Assistindo</setting>', nimbus_xml)
             self.assertIn('<setting id="trailersetting" type="string">2</setting>', nimbus_xml)
             self.assertIn('<setting id="trailersource" type="string">0</setting>', nimbus_xml)
-            self.assertIn('<setting id="trailerdelaysecs" type="string">2</setting>', nimbus_xml)
+            self.assertIn('<setting id="trailerdelaysecs" type="string">1</setting>', nimbus_xml)
+            self.assertIn('<setting id="enable.clearlogo" type="bool">true</setting>', nimbus_xml)
+            self.assertIn('<setting id="skin.forcedview.seasons" type="string">Flix</setting>', nimbus_xml)
+            self.assertIn('<setting id="skin.forcedview.episodes.inside" type="string">FlixScape</setting>', nimbus_xml)
+            self.assertIn('<setting id="skin.forcedview.episodes.outside" type="string">FlixScape</setting>', nimbus_xml)
 
             cpath_db = os.path.join(userdata_dir, "addon_data", "script.nimbus.helper", "cpath_cache.db")
             self.assertTrue(os.path.isfile(cpath_db))
@@ -433,6 +506,23 @@ class WatchHistoryTests(unittest.TestCase):
         self.assertIn("https://cdn.example/video?a=1&amp;b=2", mpd)
         self.assertIn('indexRange="739-1118"', mpd)
 
+        # Verify LocalMpdServer handles both HEAD (CCurlFile::Stat) and GET instantaneously with Connection: close
+        import urllib.request
+        srv = trailer_resolver.LocalMpdServer()
+        try:
+            url = srv.register("YY4__ZDJCnA", mpd)
+            head_req = urllib.request.Request(url, method="HEAD")
+            with urllib.request.urlopen(head_req, timeout=2) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "application/dash+xml")
+                self.assertEqual(resp.headers.get("Connection"), "close")
+                self.assertEqual(resp.read(), b"")
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.read().decode("utf-8"), mpd)
+        finally:
+            srv.stop()
+
     def test_continue_watching_lifecycle_and_manifest_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
             rec = watch_history.set_pending_playback(
@@ -464,6 +554,29 @@ class WatchHistoryTests(unittest.TestCase):
 
             watch_history.save_cached_catalog(tmp, "https://a.example|movie|top", [{"id": "tt1", "name": "Film"}])
             self.assertEqual(watch_history.get_cached_catalog(tmp, "https://a.example|movie|top")[0]["id"], "tt1")
+            self.assertIsNone(watch_history.get_cached_catalog(tmp, "https://a.example|movie|top", ttl=-1))
+            self.assertEqual(
+                watch_history.get_cached_catalog(tmp, "https://a.example|movie|top", ttl=-1, allow_stale=True)[0]["id"],
+                "tt1",
+            )
+
+            # Next episode queueing in Continue Watching
+            queued = watch_history.queue_next_episode(
+                tmp,
+                {
+                    "imdb": "tt0944947",
+                    "show_title": "Game of Thrones",
+                    "season": 1,
+                    "episode": 2,
+                    "title": "The Kingsroad",
+                    "plot": "Next ep plot",
+                    "thumb": "https://img/1x02.jpg",
+                },
+            )
+            self.assertEqual(queued["key"], "series:tt0944947:1:2")
+            cw_series = watch_history.get_continue_watching(tmp, "series")
+            self.assertEqual(len(cw_series), 1)
+            self.assertTrue(cw_series[0]["is_next_episode"])
 
 
 class RouterStubTests(unittest.TestCase):
@@ -509,6 +622,8 @@ class RouterStubTests(unittest.TestCase):
                 self.art = {}
                 self.mime_type = ""
                 self.content_lookup = True
+                self.props = {}
+                self.info = {}
 
             def setSubtitles(self, subs):
                 self.subtitles = subs
@@ -521,6 +636,12 @@ class RouterStubTests(unittest.TestCase):
 
             def setContentLookup(self, flag):
                 self.content_lookup = flag
+
+            def setProperty(self, k, v):
+                self.props[k] = v
+
+            def setInfo(self, kind, info):
+                self.info = info
 
         window_props = {}
 
@@ -829,6 +950,168 @@ class RouterStubTests(unittest.TestCase):
         self.assertIn("[OFFLINE]", selected_calls[0]["items"][2].label)
         self.assertTrue(resolved["ok"])
         self.assertEqual(resolved["path"], "https://cdn/4k-ok.mp4")
+
+    def test_series_seasons_episodes_cards_and_catalog_pagination(self):
+        fake_modules, _, dir_items, _, _, _, _ = self._build_fake_kodi_modules()
+        sample_meta = {
+            "name": "Game of Thrones",
+            "description": "Sinopse da série",
+            "poster": "https://img/poster.jpg",
+            "background": "https://img/bg.jpg",
+            "logo": "https://img/clearlogo.png",
+            "imdbRating": "9.2",
+            "genres": ["Drama", "Fantasy"],
+            "videos": [
+                {"season": 1, "episode": 1, "name": "Winter Is Coming", "overview": "Ep 1 plot", "thumbnail": "https://img/1x01.jpg", "released": "2011-04-17T00:00:00.000Z"},
+                {"season": 2, "episode": 1, "name": "The North Remembers", "overview": "Ep 2x1 plot", "thumbnail": "https://img/2x01.jpg", "released": "2012-04-01T00:00:00.000Z"},
+            ],
+        }
+
+        # 1. Multi-season series -> Season cards
+        with patch.dict(sys.modules, fake_modules):
+            with patch.object(sys, "argv", ["plugin://plugin.video.stremiobridge/", "7", "?action=series&base_url=https%3A%2F%2Faddon.example&id=tt0944947"]):
+                if "default" in sys.modules:
+                    del sys.modules["default"]
+                import default as router_mod
+                with patch.object(stremio, "get_series_meta_enriched", return_value=sample_meta):
+                    router_mod.main()
+
+        self.assertEqual(len(dir_items), 2)
+        self.assertEqual(dir_items[0]["li"].label, "Temporada 1")
+        self.assertIn("action=season", dir_items[0]["url"])
+        self.assertEqual(dir_items[0]["li"].art["clearlogo"], "https://img/clearlogo.png")
+        self.assertEqual(dir_items[0]["li"].art["fanart"], "https://img/1x01.jpg")
+
+        # 2. Season 1 -> 16:9 Episode preview cards
+        dir_items.clear()
+        with patch.dict(sys.modules, fake_modules):
+            with patch.object(sys, "argv", ["plugin://plugin.video.stremiobridge/", "7", "?action=season&base_url=https%3A%2F%2Faddon.example&id=tt0944947&season=1"]):
+                if "default" in sys.modules:
+                    del sys.modules["default"]
+                import default as router_mod
+                with patch.object(stremio, "get_series_meta_enriched", return_value=sample_meta):
+                    router_mod.main()
+
+        self.assertEqual(len(dir_items), 1)
+        ep_li = dir_items[0]["li"]
+        self.assertIn("1x01", ep_li.label)
+        self.assertEqual(ep_li.art["landscape"], "https://img/1x01.jpg")
+        self.assertEqual(ep_li.art["fanart"], "https://img/1x01.jpg")
+        self.assertEqual(ep_li.art["clearlogo"], "https://img/clearlogo.png")
+        self.assertEqual(ep_li.info["plot"], "Ep 1 plot")
+
+        # 3. Catalog pagination appends 'Próxima página' when >= 20 items
+        dir_items.clear()
+        page_metas = [{"id": f"tt00000{i:02d}", "name": f"Filme {i}", "poster": "https://img/p.jpg", "background": "https://img/b.jpg", "logo": "https://img/l.png", "trailer": "plugin://plugin.video.youtube/play/?video_id=12345678901"} for i in range(20)]
+        with patch.dict(sys.modules, fake_modules):
+            with patch.object(sys, "argv", ["plugin://plugin.video.stremiobridge/", "7", "?action=catalog&base_url=https%3A%2F%2Faddon.example&type=movie&id=pop"]):
+                if "default" in sys.modules:
+                    del sys.modules["default"]
+                import default as router_mod
+                with patch.object(stremio, "get_catalog", return_value=page_metas):
+                    router_mod.main()
+
+        self.assertEqual(len(dir_items), 21)
+        self.assertIn("Próxima página", dir_items[-1]["li"].label)
+        self.assertIn("skip=20", dir_items[-1]["url"])
+
+    def test_stream_picker_addon_tabs_filtering_and_xml_valid(self):
+        import xml.etree.ElementTree as ET
+
+        sample = [
+            {"addon": "FenixFlix", "logo": "https://img/f.png", "url": "https://s/1.mp4"},
+            {"addon": "FenixFlix", "logo": "https://img/f.png", "url": "https://s/2.mp4"},
+            {"addon": "BestCine", "logo": "https://img/b.png", "url": "https://s/3.mp4"},
+        ]
+        tabs = stream_picker.build_addon_tabs(sample)
+        self.assertEqual([(t[0], t[1], t[2]) for t in tabs], [
+            ("", "Todos (3)", 3),
+            ("FenixFlix", "FenixFlix (2)", 2),
+            ("BestCine", "BestCine (1)", 1),
+        ])
+        self.assertEqual(tabs[1][3], "https://img/f.png")
+
+        all_entries = stream_picker.filter_streams_by_addon(sample, "")
+        self.assertEqual([i for i, _ in all_entries], [0, 1, 2])
+        best_entries = stream_picker.filter_streams_by_addon(sample, "BestCine")
+        self.assertEqual([i for i, _ in best_entries], [2])
+
+        xml_file = os.path.join(ROOT_DIR, "resources", "skins", "Default", "1080i", "StreamPicker.xml")
+        self.assertTrue(os.path.isfile(xml_file))
+        root = ET.parse(xml_file).getroot()
+        self.assertEqual(root.tag, "window")
+        ids = {el.attrib.get("id") for el in root.findall(".//control") if "id" in el.attrib}
+        self.assertTrue({"100", "200", "201", "300"}.issubset(ids))
+
+    def test_auto_retry_skips_excluded_urls_and_saves_source_url(self):
+        fake_modules, resolved, _, _, _, _, settings_store = self._build_fake_kodi_modules()
+        settings_store["auto_play_first"] = "true"
+        settings_store["preferred_addon"] = "BestCine"
+        settings_store["preferred_quality"] = "1080p"
+        settings_store["preferred_language"] = "dublado"
+
+        sample_streams = [
+            {
+                "addon": "BestCine",
+                "logo": "",
+                "label": "1080p Dublado #1",
+                "display_label": "1080p Dublado #1",
+                "display_label2": "BestCine",
+                "quality_key": "1080p",
+                "audio_key": "dublado",
+                "quality_rank": 300,
+                "url": "https://bestcine.test/r/server1",
+            },
+            {
+                "addon": "BestCine",
+                "logo": "",
+                "label": "1080p Dublado #2",
+                "display_label": "1080p Dublado #2",
+                "display_label2": "BestCine",
+                "quality_key": "1080p",
+                "audio_key": "dublado",
+                "quality_rank": 300,
+                "url": "https://bestcine.test/r/server2",
+            },
+        ]
+        probed_urls = []
+
+        def fake_probe(url, timeout=8):
+            probed_urls.append(url)
+            return {"ok": True, "final_url": "http://64.31.16.117/play/token2", "content_type": "video/mp4", "status": 206, "error": ""}
+
+        saved_pending = {}
+
+        def fake_save_pending(data_dir, rec):
+            saved_pending.update(rec)
+            return rec
+
+        with patch.dict(sys.modules, fake_modules):
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "plugin://plugin.video.stremiobridge/",
+                    "9",
+                    "?action=play&type=movie&imdb=tt22084616&title=Homem-Aranha&exclude_urls=https%3A%2F%2Fbestcine.test%2Fr%2Fserver1&retry_count=1",
+                ],
+            ):
+                if "default" in sys.modules:
+                    del sys.modules["default"]
+                import default as router_mod
+                with patch.object(router_mod, "_load_addons", return_value=[{"base_url": "https://bestcine.test", "manifest": {"name": "BestCine"}}]):
+                    with patch.object(stremio, "gather_streams", return_value=sample_streams):
+                        with patch.object(stremio, "gather_subtitles", return_value=[]):
+                            with patch.object(stremio, "probe_stream_url", side_effect=fake_probe):
+                                with patch.object(watch_history, "set_pending_playback", side_effect=fake_save_pending):
+                                    router_mod.main()
+
+        # Server 1 was excluded, so probe skipped it and immediately selected Server 2
+        self.assertEqual(probed_urls, ["https://bestcine.test/r/server2"])
+        self.assertTrue(resolved["ok"])
+        self.assertEqual(saved_pending["source_url"], "https://bestcine.test/r/server2")
+        self.assertEqual(saved_pending["retry_count"], 1)
+        self.assertIn("https://bestcine.test/r/server1", saved_pending["exclude_urls"])
 
 
 if __name__ == "__main__":

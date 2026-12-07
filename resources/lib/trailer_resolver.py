@@ -20,6 +20,27 @@ _MAX_MPD_FILES = 25
 _LOCK = threading.Lock()
 _VISITOR_CACHE = {}
 _MPD_CACHE = {}
+_DIRECT_CACHE = {}
+_DIRECT_PREFERRED_ITAGS = (22, 18)  # 720p, 360p muxed H.264/AAC progressive MP4
+
+_IOS_HLS_CLIENT = {
+    "name": "IOS_HLS",
+    "client_id": "5",
+    "client_version": "20.20.7",
+    "user_agent": "com.google.ios.youtube/20.20.7 (iPhone16,2; U; CPU iOS 18_5_0 like Mac OS X)",
+    "context": {
+        "clientName": "IOS",
+        "clientVersion": "20.20.7",
+        "deviceMake": "Apple",
+        "deviceModel": "iPhone16,2",
+        "osName": "iOS",
+        "osVersion": "18.5.0.22F76",
+        "platform": "MOBILE",
+        "hl": "pt",
+        "gl": "BR",
+    },
+    "params": "2AMB",
+}
 
 _CLIENTS = [
     {
@@ -140,6 +161,195 @@ def _get_visitor_data(client, timeout=5):
         with _LOCK:
             _VISITOR_CACHE[cname] = (vd, now)
     return vd
+
+
+def warm_visitor_data(timeout=5):
+    """Pre-warm YouTube IOS_HLS visitorData in background so the very first trailer resolves fast."""
+    try:
+        return bool(_get_visitor_data(_IOS_HLS_CLIENT, timeout=timeout))
+    except Exception:
+        return False
+
+
+def resolve_direct_hls(video_id, timeout=5):
+    """Resolve a YouTube video_id into a direct Google HTTPS HLS manifest URL (zero 403, zero local server, zero UI freeze).
+
+    Cached in memory for 20 minutes. Returns dict with {video_id, url, user_agent, duration, mime_type} or None.
+    """
+    vid = extract_youtube_id(video_id)
+    if not vid:
+        return None
+
+    now = time.time()
+    with _LOCK:
+        cached = _DIRECT_CACHE.get(f"hls:{vid}")
+        if cached and (now - cached["ts"] < _MPD_CACHE_TTL):
+            return cached
+
+    client = _IOS_HLS_CLIENT
+    vd = _get_visitor_data(client, timeout=timeout)
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": "https://m.youtube.com",
+        "User-Agent": client["user_agent"],
+        "X-YouTube-Client-Name": client["client_id"],
+        "X-YouTube-Client-Version": client["client_version"],
+    }
+    if vd:
+        headers["X-Goog-Visitor-Id"] = vd
+
+    body = {
+        "videoId": vid,
+        "context": {"client": client["context"]},
+        "params": client["params"],
+        "contentCheckOk": True,
+        "racyCheckOk": True,
+    }
+    try:
+        data = _post_json(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            body,
+            headers,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+
+    ps = data.get("playabilityStatus") or {}
+    status = ps.get("status")
+    if status in ("UNPLAYABLE", "ERROR"):
+        reason = str(ps.get("reason") or "")
+        entry = {"video_id": vid, "unplayable": True, "reason": reason, "ts": time.time()}
+        with _LOCK:
+            _DIRECT_CACHE[f"hls:{vid}"] = entry
+        return entry
+    if status != "OK":
+        return None
+
+    hls_url = ((data.get("streamingData") or {}).get("hlsManifestUrl") or "").strip()
+    if not hls_url:
+        return None
+
+    dur = int((data.get("videoDetails") or {}).get("lengthSeconds") or 120)
+    entry = {
+        "video_id": vid,
+        "url": hls_url,
+        "user_agent": client["user_agent"],
+        "duration": dur,
+        "mime_type": "application/vnd.apple.mpegurl",
+        "ts": time.time(),
+    }
+    with _LOCK:
+        _DIRECT_CACHE[f"hls:{vid}"] = entry
+    return entry
+
+
+def _probe_direct_range(url, user_agent, timeout=3):
+    """Quick 1 KB Range probe to confirm Google CDN serves the progressive MP4 without 403."""
+    req = Request(
+        url,
+        headers={"User-Agent": user_agent, "Range": "bytes=0-1023"},
+        method="GET",
+    )
+    try:
+        with urlopen(req, timeout=timeout, context=_build_ssl_context()) as resp:
+            status = getattr(resp, "status", 200)
+            chunk = resp.read(256)
+            return status in (200, 206) and len(chunk) > 0
+    except Exception:
+        return False
+
+
+def resolve_direct_stream(video_id, timeout=5, verify_stream=True):
+    """Resolve a YouTube video_id into a direct HTTPS progressive MP4 URL (no local server, no ISA, no plugin freeze).
+
+    Cached in memory for 20 minutes. Returns dict with {video_id, url, user_agent, duration, mime_type} or None.
+    """
+    vid = extract_youtube_id(video_id)
+    if not vid:
+        return None
+
+    now = time.time()
+    with _LOCK:
+        cached = _DIRECT_CACHE.get(vid)
+        if cached and (now - cached["ts"] < _MPD_CACHE_TTL):
+            return cached
+
+    ordered_clients = sorted(_CLIENTS, key=lambda c: 0 if c["name"] == "ANDROID_VR" else 1)
+    for client in ordered_clients:
+        vd = _get_visitor_data(client, timeout=timeout)
+        headers = {
+            "Content-Type": "application/json",
+            "Origin": "https://www.youtube.com",
+            "User-Agent": client["user_agent"],
+            "X-YouTube-Client-Name": client["client_id"],
+            "X-YouTube-Client-Version": client["client_version"],
+        }
+        if vd:
+            headers["X-Goog-Visitor-Id"] = vd
+
+        try:
+            data = _post_json(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                {
+                    "videoId": vid,
+                    "context": {"client": client["context"]},
+                    "contentCheckOk": True,
+                    "racyCheckOk": True,
+                },
+                headers,
+                timeout=timeout,
+            )
+        except Exception:
+            continue
+
+        ps = data.get("playabilityStatus") or {}
+        status = ps.get("status")
+        if status in ("UNPLAYABLE", "ERROR"):
+            reason = str(ps.get("reason") or "")
+            if any(k in reason.lower() for k in ("country", "país", "private", "privado", "unavailable", "indisponível", "removed", "removido")):
+                entry = {"video_id": vid, "unplayable": True, "reason": reason, "ts": time.time()}
+                with _LOCK:
+                    _DIRECT_CACHE[vid] = entry
+                return entry
+            continue
+        if status != "OK":
+            continue
+
+        fmts = (data.get("streamingData") or {}).get("formats") or []
+        by_itag = {f.get("itag"): f for f in fmts if f.get("url")}
+        chosen = None
+        for itag in _DIRECT_PREFERRED_ITAGS:
+            if itag in by_itag:
+                chosen = by_itag[itag]
+                break
+        if not chosen:
+            for f in fmts:
+                if f.get("url") and "mp4" in (f.get("mimeType") or "").lower():
+                    chosen = f
+                    break
+        if not chosen:
+            continue
+
+        stream_url = chosen["url"]
+        if verify_stream and not _probe_direct_range(stream_url, client["user_agent"], timeout=min(3, timeout)):
+            continue
+
+        dur = int((data.get("videoDetails") or {}).get("lengthSeconds") or 120)
+        entry = {
+            "video_id": vid,
+            "url": stream_url,
+            "user_agent": client["user_agent"],
+            "duration": dur,
+            "mime_type": "video/mp4",
+            "itag": chosen.get("itag"),
+            "ts": time.time(),
+        }
+        with _LOCK:
+            _DIRECT_CACHE[vid] = entry
+        return entry
+
+    return None
 
 
 def _pick_video_format(adaptive_formats):
@@ -277,7 +487,8 @@ def resolve_mpd_xml(video_id, timeout=5):
         if cached and (now - cached["ts"] < _MPD_CACHE_TTL) and cached.get("mpd_xml"):
             return cached
 
-    for client in _CLIENTS:
+    ordered_clients = sorted(_CLIENTS, key=lambda c: 0 if c["name"] == "ANDROID_VR" else 1)
+    for client in ordered_clients:
         vd = _get_visitor_data(client, timeout=timeout)
         headers = {
             "Content-Type": "application/json",
@@ -304,7 +515,13 @@ def resolve_mpd_xml(video_id, timeout=5):
         except Exception:
             continue
 
-        status = (data.get("playabilityStatus") or {}).get("status")
+        ps = data.get("playabilityStatus") or {}
+        status = ps.get("status")
+        if status in ("UNPLAYABLE", "ERROR"):
+            reason = str(ps.get("reason") or "")
+            if any(k in reason.lower() for k in ("country", "país", "private", "privado", "unavailable", "indisponível", "removed", "removido")):
+                return {"video_id": vid, "unplayable": True, "reason": reason}
+            continue
         if status != "OK":
             continue
 
@@ -347,25 +564,51 @@ class LocalMpdServer:
         parent = self
 
         class _Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, format, *args):  # noqa: A002
                 return
 
-            def do_GET(self):  # noqa: N802
+            def _resolve_body(self):
                 path = self.path.split("?", 1)[0].strip("/")
                 if path.startswith("mpd/") and path.endswith(".mpd"):
                     vid = path[4:-4]
                     with parent._lock:
                         xml_str = parent._store.get(vid)
                     if xml_str:
-                        body = xml_str.encode("utf-8")
-                        self.send_response(200)
-                        self.send_header("Content-Type", "application/dash+xml")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
-                        return
-                self.send_response(404)
-                self.end_headers()
+                        return xml_str.encode("utf-8")
+                return None
+
+            def do_HEAD(self):  # noqa: N802
+                body = self._resolve_body()
+                if body is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/dash+xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                self.close_connection = True
+
+            def do_GET(self):  # noqa: N802
+                body = self._resolve_body()
+                if body is not None:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/dash+xml")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                self.close_connection = True
 
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self._server.daemon_threads = True

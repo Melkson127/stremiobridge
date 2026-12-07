@@ -30,8 +30,21 @@ IVARBRANDT_PACKAGES = {
 YOUTUBE_FALLBACK_URL = f"{KODI_OMEGA_REPO_BASE}/plugin.video.youtube/plugin.video.youtube-7.4.4.zip"
 INPUTSTREAM_ADAPTIVE_VERSION_FALLBACK = "21.5.25"
 
-DEFAULT_TRAILER_DELAY_SECS = 2
-MAX_ADDON_HOME_WIDGETS = 5
+DEFAULT_TRAILER_DELAY_SECS = 1
+MAX_ADDON_HOME_WIDGETS = 4
+
+_UNUSED_HOME_MENU_SETTINGS = (
+    "homemenunomusicbutton",
+    "homemenunomusicvideobutton",
+    "homemenunotvbutton",
+    "homemenunoradiobutton",
+    "homemenunopicturesbutton",
+    "homemenunoweatherbutton",
+    "homemenunogamesbutton",
+    "homemenunovideosbutton",
+    "homemenunofavbutton",
+    "homemenunocustom3button",
+)
 
 TMDB_PLAYER_JSON = {
     "name": "Stremio Bridge",
@@ -387,10 +400,12 @@ def _build_nimbus_xml_files(cpaths=None):
 
 
 def patch_nimbus_trailer_timer(addons_dir):
-    """Patch Nimbus's autoplay_trailer_timer so:
+    """Patch Nimbus's autoplay_trailer_timer and TrailerControl includes so:
     1. TV series from TMDb Helper (which lack ListItem.IMDBNumber) ALSO play trailers.
-    2. Empty trailers or active dialogs/players never trigger 'error opening []'.
-    3. Trailer playback dispatches asynchronously via service.py (SetProperty) so UI navigation never freezes.
+    2. Timers.xml triggers async direct-HTTPS resolution via service.py (SetProperty(stremiobridge.trailer_req,...))
+       instead of blocking Kodi's UI thread for 1.7-2.5s inside PlayMedia(plugin://plugin.video.youtube/...).
+    3. Zero local HTTP server / zero InputStream Adaptive / zero HTTP 403 / zero navigation freeze.
+    4. HomeTrailerControl always starts autoplay_trailer_timer on card switch and clears pending requests on unfocus.
     """
     timers_path = os.path.join(addons_dir, "skin.nimbus", "xml", "Timers.xml")
     if not os.path.isfile(timers_path):
@@ -399,17 +414,20 @@ def patch_nimbus_trailer_timer(addons_dir):
     with open(timers_path, "r", encoding="utf-8", errors="replace") as fh:
         xml_text = fh.read()
 
+    cond = (
+        "!String.IsEmpty(ListItem.Trailer) + !Player.HasMedia + "
+        "!Window.IsVisible(DialogSelect.xml) + !Window.IsVisible(DialogConfirm.xml) + "
+        "!Window.IsVisible(StreamPicker.xml) + "
+        "[ControlGroup(2000).HasFocus | Control.HasFocus(50) | Control.HasFocus(51) | "
+        "Control.HasFocus(54) | Control.HasFocus(55) | Control.HasFocus(56)]"
+    )
     new_block = (
         "    <timer>\n"
         "        <name>autoplay_trailer_timer</name>\n"
-        "        <description>Timer to autoplay trailers (async non-blocking via Stremio Bridge)</description>\n"
+        "        <description>Timer to autoplay trailers (async direct HTTPS, zero UI freeze)</description>\n"
         "        <start reset=\"true\">Control.HasFocus($PARAM[list_id])</start>\n"
         "        <stop>Integer.IsGreaterOrEqual(Skin.TimerElapsedSecs(autoplay_trailer_timer),Skin.Numeric(TrailerDelaySecs))</stop>\n"
-        "        <onstop condition=\"!String.IsEmpty(ListItem.Trailer) + !Player.HasMedia + "
-        "!Window.IsVisible(DialogSelect.xml) + !Window.IsVisible(DialogConfirm.xml) + "
-        "[ControlGroup(2000).HasFocus | Control.HasFocus(50) | Control.HasFocus(51) | "
-        "Control.HasFocus(54) | Control.HasFocus(55) | Control.HasFocus(56)]\">"
-        "SetProperty(stremiobridge.trailer_req,$INFO[ListItem.Trailer],Home)</onstop>\n"
+        f"        <onstop condition=\"{cond}\">SetProperty(stremiobridge.trailer_req,$INFO[ListItem.Trailer],Home)</onstop>\n"
         "    </timer>"
     )
 
@@ -424,7 +442,109 @@ def patch_nimbus_trailer_timer(addons_dir):
     if patched != xml_text:
         with open(timers_path, "w", encoding="utf-8") as fh:
             fh.write(patched)
+
+    # Also patch HomeTrailerControl & VideoTrailerControl in Includes.xml so:
+    # - switching directly from a playing trailer card still starts autoplay_trailer_timer
+    # - onunfocus clears any pending async trailer request immediately
+    includes_path = os.path.join(addons_dir, "skin.nimbus", "xml", "Includes.xml")
+    if os.path.isfile(includes_path):
+        with open(includes_path, "r", encoding="utf-8", errors="replace") as fh:
+            inc_text = fh.read()
+        new_inc = inc_text
+        old_focus = (
+            '<onfocus condition="!Player.HasMedia + String.IsEqual(Skin.String(trailerSetting),2) '
+            '+ String.IsEmpty(Skin.String(TrailerPlaying))">Skin.TimerStart(autoplay_trailer_timer)</onfocus>'
+        )
+        new_focus = (
+            '<onfocus condition="String.IsEqual(Skin.String(trailerSetting),2)">'
+            'Skin.TimerStart(autoplay_trailer_timer)</onfocus>'
+        )
+        if old_focus in new_inc:
+            new_inc = new_inc.replace(old_focus, new_focus, 1)
+
+        clear_tag = '<onunfocus>ClearProperty(stremiobridge.trailer_req,Home)</onunfocus>'
+        if clear_tag not in new_inc:
+            new_inc = new_inc.replace(
+                '<onunfocus condition="!String.IsEmpty(Skin.String(TrailerPlaying))">Skin.Reset(TrailerPlaying)</onunfocus>',
+                '<onunfocus condition="!String.IsEmpty(Skin.String(TrailerPlaying))">Skin.Reset(TrailerPlaying)</onunfocus>\n\t\t\t' + clear_tag,
+            )
+        if new_inc != inc_text:
+            with open(includes_path, "w", encoding="utf-8") as fh:
+                fh.write(new_inc)
     return True
+
+
+def patch_nimbus_performance(addons_dir):
+    """Optimize Nimbus skin animations for smooth 60fps navigation on modest GPUs.
+
+    1. Disables the infinite 60fps GlowPulse loop (lets Kodi's dirty-region renderer idle cleanly).
+    2. Speeds up vertical widget slide animations from 500ms to 220ms for snappier scrolling.
+    """
+    anim_path = os.path.join(addons_dir, "skin.nimbus", "xml", "Includes_Animations.xml")
+    if not os.path.isfile(anim_path):
+        return False
+
+    with open(anim_path, "r", encoding="utf-8", errors="replace") as fh:
+        xml_text = fh.read()
+
+    patched = xml_text
+    # Disable continuous GlowPulse loop that prevents GPU dirty-region sleep
+    glow_re = re.compile(
+        r'(<include name="GlowPulse">\s*<animation type="Conditional" condition=")true(" pulse="true">)',
+        re.DOTALL,
+    )
+    patched = glow_re.sub(r'\1false\2', patched)
+
+    # Make widget vertical scrolling crisp (220ms instead of sluggish 500ms)
+    patched = patched.replace(
+        'effect="slide" end="0,-184" time="500"',
+        'effect="slide" end="0,-184" time="220"',
+    )
+
+    if patched != xml_text:
+        with open(anim_path, "w", encoding="utf-8") as fh:
+            fh.write(patched)
+    return True
+
+
+def configure_kodi_performance(userdata_dir):
+    """Write lightweight GPU/dirty-region advancedsettings.xml and tune Kodi 21 network file cache."""
+    adv_path = os.path.join(userdata_dir, "advancedsettings.xml")
+    desired_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<advancedsettings>\n"
+        "    <imageres>540</imageres>\n"
+        "    <fanartres>720</fanartres>\n"
+        "    <bginfoloadermaxthreads>2</bginfoloadermaxthreads>\n"
+        "    <gui>\n"
+        "        <algorithmdirtyregions>3</algorithmdirtyregions>\n"
+        "        <nofliptimeout>0</nofliptimeout>\n"
+        "    </gui>\n"
+        "</advancedsettings>\n"
+    )
+    # Only write if missing or managed by Stremio Bridge (preserve custom user advancedsettings)
+    should_write = not os.path.isfile(adv_path)
+    if not should_write:
+        try:
+            existing = open(adv_path, "r", encoding="utf-8", errors="replace").read()
+            if "algorithmdirtyregions" not in existing and len(existing.strip()) < 100:
+                should_write = True
+        except Exception:
+            should_write = False
+    if should_write:
+        os.makedirs(userdata_dir, exist_ok=True)
+        with open(adv_path, "w", encoding="utf-8") as fh:
+            fh.write(desired_xml)
+
+    # Tune Kodi 21 built-in network cache via JSON-RPC when running inside Kodi
+    try:
+        _jsonrpc("Settings.SetSettingValue", {"setting": "filecache.buffermode", "value": 1})
+        _jsonrpc("Settings.SetSettingValue", {"setting": "filecache.memorysize", "value": 64})
+        _jsonrpc("Settings.SetSettingValue", {"setting": "filecache.chunksize", "value": 262144})
+        _jsonrpc("Settings.SetSettingValue", {"setting": "filecache.readfactor", "value": 400})
+    except Exception:
+        pass
+    return adv_path
 
 
 def _build_ssl_context():
@@ -565,14 +685,13 @@ def configure_youtube(userdata_dir):
     xml_text = _upsert_xml_setting(xml_text, "kodion.setup_wizard.forced_runs", "2000000000")
     xml_text = _upsert_xml_setting(xml_text, "youtube.language", "pt")
     xml_text = _upsert_xml_setting(xml_text, "youtube.region", "BR")
-    # Fast & reliable trailer playback on Kodi 21: InputStream Adaptive + H.264/AAC 720p Auto (avoids AV1/VP9/HDR/4K lag)
+    # Fast, zero-403 trailer playback via InputStream Adaptive HLS (no DASH stream_proxy 403s, no 19s FFmpeg HLS probe freeze):
     xml_text = _upsert_xml_setting(xml_text, "kodion.video.quality.ask", "false")
     xml_text = _upsert_xml_setting(xml_text, "kodion.video.quality.isa", "true")
-    xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.videos", "true")
-    xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.stream.select", "1")
-    xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.quality.selection", "3")
-    xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.stream.features", "avc1,mp4a,filter")
-    xml_text = _upsert_xml_setting(xml_text, "youtube.http.stream_redirect", "true")
+    xml_text = _upsert_xml_setting(xml_text, "kodion.mpd.videos", "false")
+    xml_text = _upsert_xml_setting(xml_text, "kodion.video.stream.select", "1")
+    xml_text = _upsert_xml_setting(xml_text, "kodion.video.quality", "3")
+    xml_text = _upsert_xml_setting(xml_text, "youtube.http.stream_redirect", "false")
     xml_text = _upsert_xml_setting(xml_text, "kodion.debug.log.level", "4")
 
     with open(settings_path, "w", encoding="utf-8") as fh:
@@ -601,6 +720,14 @@ def configure_tmdb_helper(userdata_dir):
     xml_text = _upsert_xml_setting(xml_text, "tmdb_details", "true")
     xml_text = _upsert_xml_setting(xml_text, "default_player_movies", "stremiobridge.json play_movie")
     xml_text = _upsert_xml_setting(xml_text, "default_player_episodes", "stremiobridge.json play_episode")
+    # Performance optimizations: medium (720p) artwork instead of 4K original, RAM cache, disable heavy Fanart.tv/read-ahead
+    xml_text = _upsert_xml_setting(xml_text, "artwork_quality", "2")
+    xml_text = _upsert_xml_setting(xml_text, "use_mem_cache", "true")
+    xml_text = _upsert_xml_setting(xml_text, "max_threads", "10")
+    xml_text = _upsert_xml_setting(xml_text, "fanarttv_lookup", "false")
+    xml_text = _upsert_xml_setting(xml_text, "widget_fanarttv_lookup", "false")
+    xml_text = _upsert_xml_setting(xml_text, "service_fanarttv_lookup", "false")
+    xml_text = _upsert_xml_setting(xml_text, "service_listitem_read_ahead", "false")
 
     with open(settings_path, "w", encoding="utf-8") as fh:
         fh.write(xml_text)
@@ -656,6 +783,7 @@ def configure_nimbus_interface(
             with open(os.path.join(nimbus_xml_dir, name), "w", encoding="utf-8") as fh:
                 fh.write(content)
         patch_nimbus_trailer_timer(addons_dir)
+        patch_nimbus_performance(addons_dir)
 
     nimbus_data_dir = os.path.join(userdata_dir, "addon_data", "skin.nimbus")
     os.makedirs(nimbus_data_dir, exist_ok=True)
@@ -668,15 +796,19 @@ def configure_nimbus_interface(
 
     delay_str = str(max(1, int(trailer_delay_secs)))
     xml_text = _upsert_xml_setting(xml_text, "firsttimerun", "true", "bool")
-    xml_text = _upsert_xml_setting(xml_text, "tmdbhelper.service", "true", "bool")
+    # Nimbus does not read TMDbHelper.ListItem.* properties; disabling its background monitor frees significant CPU
+    xml_text = _upsert_xml_setting(xml_text, "tmdbhelper.service", "false", "bool")
+    xml_text = _upsert_xml_setting(xml_text, "enable.backgroundblur", "false", "bool")
+    xml_text = _upsert_xml_setting(xml_text, "disable.persistentartwork", "true", "bool")
     xml_text = _upsert_xml_setting(xml_text, "homemenunomoviesbutton", "false", "bool")
     xml_text = _upsert_xml_setting(xml_text, "homemenunomoviebutton", "false", "bool")
     xml_text = _upsert_xml_setting(xml_text, "homemenunotvshowsbutton", "false", "bool")
     xml_text = _upsert_xml_setting(xml_text, "homemenunotvshowbutton", "false", "bool")
     xml_text = _upsert_xml_setting(xml_text, "homemenunocustom1button", "false", "bool")
     xml_text = _upsert_xml_setting(xml_text, "homemenunocustom2button", "false", "bool")
-    xml_text = _upsert_xml_setting(xml_text, "homemenunocustom3button", "true", "bool")
     xml_text = _upsert_xml_setting(xml_text, "homemenunoprogramsbutton", "false", "bool")
+    for hidden_key in _UNUSED_HOME_MENU_SETTINGS:
+        xml_text = _upsert_xml_setting(xml_text, hidden_key, "true", "bool")
     xml_text = _upsert_xml_setting(xml_text, "trailersetting", str(trailer_mode), "string")
     xml_text = _upsert_xml_setting(xml_text, "trailersource", "0", "string")
     xml_text = _upsert_xml_setting(xml_text, "trailerdelaysecs", delay_str, "string")
@@ -684,9 +816,84 @@ def configure_nimbus_interface(
     xml_text = _upsert_xml_setting(xml_text, "menutvshowlabel", "Filmes", "string")
     xml_text = _upsert_xml_setting(xml_text, "menucustom1label", "Séries", "string")
     xml_text = _upsert_xml_setting(xml_text, "menucustom2label", "Continuar Assistindo", "string")
+    # Rich card views with previews & synopses for BOTH TMDb Helper and Stremio Bridge:
+    # - Movies / TV Shows / Seasons -> Flix (poster cards + Hero backdrop + clearlogo + synopsis)
+    # - Episodes -> FlixScape (16:9 episode preview cards + scene stills + full episode synopsis)
+    xml_text = _upsert_xml_setting(xml_text, "enable.clearlogo", "true", "bool")
+    xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.movies", "Flix", "string")
+    xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.tvshows", "Flix", "string")
+    xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.seasons", "Flix", "string")
+    xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.episodes.inside", "FlixScape", "string")
+    xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.episodes.outside", "FlixScape", "string")
     with open(settings_path, "w", encoding="utf-8") as fh:
         fh.write(xml_text)
     return cpaths
+
+
+def apply_nimbus_card_views(userdata_dir=None):
+    """Ensure Nimbus renders Seasons as Flix cards and Episodes as FlixScape 16:9 preview cards with synopses."""
+    if userdata_dir:
+        nimbus_data_dir = os.path.join(userdata_dir, "addon_data", "skin.nimbus")
+        os.makedirs(nimbus_data_dir, exist_ok=True)
+        settings_path = os.path.join(nimbus_data_dir, "settings.xml")
+        if os.path.isfile(settings_path):
+            with open(settings_path, "r", encoding="utf-8", errors="replace") as fh:
+                xml_text = fh.read()
+        else:
+            xml_text = "<settings>\n</settings>\n"
+        xml_text = _upsert_xml_setting(xml_text, "enable.clearlogo", "true", "bool")
+        xml_text = _upsert_xml_setting(xml_text, "tmdbhelper.service", "false", "bool")
+        xml_text = _upsert_xml_setting(xml_text, "enable.backgroundblur", "false", "bool")
+        xml_text = _upsert_xml_setting(xml_text, "disable.persistentartwork", "true", "bool")
+        for hidden_key in _UNUSED_HOME_MENU_SETTINGS:
+            xml_text = _upsert_xml_setting(xml_text, hidden_key, "true", "bool")
+        xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.movies", "Flix", "string")
+        xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.tvshows", "Flix", "string")
+        xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.seasons", "Flix", "string")
+        xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.episodes.inside", "FlixScape", "string")
+        xml_text = _upsert_xml_setting(xml_text, "skin.forcedview.episodes.outside", "FlixScape", "string")
+        with open(settings_path, "w", encoding="utf-8") as fh:
+            fh.write(xml_text)
+
+    try:
+        import xbmc
+
+        def _set_bool_if_needed(name, desired):
+            cur = xbmc.getCondVisibility(f"Skin.HasSetting({name})")
+            if desired and not cur:
+                xbmc.executebuiltin(f"Skin.SetBool({name})")
+            elif not desired and cur:
+                xbmc.executebuiltin(f"Skin.Reset({name})")
+
+        def _set_str_if_needed(name, desired):
+            if xbmc.getInfoLabel(f"Skin.String({name})") != desired:
+                xbmc.executebuiltin(f"Skin.SetString({name},{desired})")
+
+        _set_bool_if_needed("Enable.Clearlogo", True)
+        _set_bool_if_needed("tmdbhelper.service", False)
+        _set_bool_if_needed("Enable.BackgroundBlur", False)
+        _set_bool_if_needed("Disable.PersistentArtwork", True)
+        for btn in (
+            "HomeMenuNoMusicButton",
+            "HomeMenuNoMusicVideoButton",
+            "HomeMenuNoTVButton",
+            "HomeMenuNoRadioButton",
+            "HomeMenuNoPicturesButton",
+            "HomeMenuNoWeatherButton",
+            "HomeMenuNoGamesButton",
+            "HomeMenuNoVideosButton",
+            "HomeMenuNoFavButton",
+            "HomeMenuNoCustom3Button",
+        ):
+            _set_bool_if_needed(btn, True)
+        _set_str_if_needed("Skin.ForcedView.movies", "Flix")
+        _set_str_if_needed("Skin.ForcedView.tvshows", "Flix")
+        _set_str_if_needed("Skin.ForcedView.seasons", "Flix")
+        _set_str_if_needed("Skin.ForcedView.episodes.inside", "FlixScape")
+        _set_str_if_needed("Skin.ForcedView.episodes.outside", "FlixScape")
+        _set_str_if_needed("TrailerDelaySecs", str(_get_saved_trailer_delay()))
+    except Exception:
+        pass
 
 
 def _get_saved_trailer_delay():
@@ -779,6 +986,7 @@ def run_full_setup():
 
     configure_youtube(userdata_dir)
     configure_tmdb_helper(userdata_dir)
+    configure_kodi_performance(userdata_dir)
     configure_nimbus_interface(addons_dir, userdata_dir, trailer_delay_secs=trailer_delay, trailer_mode="2")
 
     try:
@@ -799,7 +1007,7 @@ def run_full_setup():
 
     # Synchronize active skin settings in memory and reload skin so unified Home + addon lists apply immediately
     xbmc.executebuiltin("Skin.SetBool(firsttimerun)")
-    xbmc.executebuiltin("Skin.SetBool(tmdbhelper.service)")
+    xbmc.executebuiltin("Skin.Reset(tmdbhelper.service)")
     xbmc.executebuiltin("Skin.Reset(HomeMenuNoMoviesButton)")
     xbmc.executebuiltin("Skin.Reset(HomeMenuNoTVShowsButton)")
     xbmc.executebuiltin("Skin.Reset(HomeMenuNoCustom1Button)")
@@ -813,6 +1021,7 @@ def run_full_setup():
     xbmc.executebuiltin("Skin.SetString(TrailerSource,0)")
     xbmc.executebuiltin(f"Skin.SetString(TrailerDelaySecs,{trailer_delay})")
     xbmc.executebuiltin("Skin.Reset(TrailerPlaying)")
+    apply_nimbus_card_views()
     xbmc.executebuiltin("Dialog.Close(all,true)")
     xbmc.executebuiltin("ReplaceWindow(Home)")
     xbmc.executebuiltin("ReloadSkin()")

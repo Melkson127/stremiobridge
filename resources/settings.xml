@@ -119,9 +119,9 @@
                     <default>true</default>
                     <control type="toggle"/>
                 </setting>
-                <setting id="trailer_delay_secs" type="integer" label="Tempo de espera para iniciar trailer na Home (segundos)" help="Tempo antes de iniciar o trailer assíncrono ao parar em um título (recomendado: 2 segundos).">
+                <setting id="trailer_delay_secs" type="integer" label="Tempo de espera para iniciar trailer na Home (segundos)" help="Tempo antes de iniciar o trailer ao parar em um título (recomendado: 1 segundo).">
                     <level>0</level>
-                    <default>2</default>
+                    <default>1</default>
                     <constraints>
                         <minimum>1</minimum>
                         <step>1</step>
@@ -198,7 +198,19 @@
                     <control type="spinner" format="string"/>
                 </setting>
             </group>
-            <group id="2" label="Rede">
+            <group id="2" label="Séries e Recuperação">
+                <setting id="auto_next_episode" type="boolean" label="Próximo episódio automático (Continuar Assistindo + aviso)" help="Ao finalizar um episódio, adiciona o próximo em Continuar Assistindo e pergunta se deseja reproduzir agora.">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+                <setting id="playback_error_recovery" type="boolean" label="Abrir listagem se o player falhar durante a reprodução" help="Se o vídeo falhar ao carregar no player, oferece abrir a lista de fontes alternativas com o servidor com falha marcado como OFFLINE.">
+                    <level>0</level>
+                    <default>true</default>
+                    <control type="toggle"/>
+                </setting>
+            </group>
+            <group id="3" label="Rede">
                 <setting id="request_timeout" type="integer" label="Timeout por addon (segundos)" help="Tempo máximo de espera por resposta de cada addon Stremio.">
                     <level>0</level>
                     <default>10</default>

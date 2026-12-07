@@ -1,17 +1,16 @@
 # -*- coding: utf-8 -*-
-"""Startup service: Nimbus + TMDb + YouTube auto-setup, async zero-freeze trailers, loading feedback, and Continue Watching."""
+"""Lightweight startup service: Nimbus + TMDb + YouTube auto-setup, loading feedback, Next Episode, and Continue Watching."""
 
-import os
 import threading
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import xbmc
 import xbmcaddon
 import xbmcgui
 import xbmcvfs
 
-from resources.lib import setup_wizard, trailer_resolver, watch_history
+from resources.lib import setup_wizard, stremio, trailer_resolver, watch_history
 
 LOADING_TITLE_PROP = "stremiobridge.loading_title"
 LOADING_TS_PROP = "stremiobridge.loading_ts"
@@ -27,24 +26,127 @@ class _PlaybackTracker(xbmc.Player):
     def __init__(self, data_dir):
         super().__init__()
         self.data_dir = data_dir
-        self.trailers_dir = os.path.join(data_dir, "trailers")
         self.active_item = None
         self.last_time = 0.0
         self.last_total = 0.0
         self.last_save = 0.0
+        self.play_started_wall = 0.0
         self.resumed = False
         self.switched_fullscreen = False
         self.loading_dlg = None
         self.loading_title = ""
         self.loading_started = 0.0
-        self._trailer_seq = 0
         self._trailer_lock = threading.Lock()
+        self._trailer_token = 0
+        self._last_trailer_req = ""
         self._playing_trailer = False
-        self._mpd_server = trailer_resolver.LocalMpdServer()
 
     def shutdown(self):
+        with self._trailer_lock:
+            self._trailer_token += 1
         self._clear_loading_overlay()
-        self._mpd_server.stop()
+
+    def _poll_trailer_request(self):
+        """Consume Nimbus's async trailer trigger without blocking Kodi's UI thread."""
+        try:
+            win = xbmcgui.Window(10000)
+            req = (win.getProperty(TRAILER_REQ_PROP) or "").strip()
+        except Exception:
+            return False
+
+        if not req:
+            self._last_trailer_req = ""
+            return False
+
+        # Clear immediately so the same trigger is consumed once
+        try:
+            win.clearProperty(TRAILER_REQ_PROP)
+        except Exception:
+            pass
+
+        vid = trailer_resolver.extract_youtube_id(req)
+        if not vid:
+            return False
+
+        if self.isPlaying() or self.loading_title:
+            return False
+
+        with self._trailer_lock:
+            self._trailer_token += 1
+            token = self._trailer_token
+            self._last_trailer_req = vid
+
+        threading.Thread(
+            target=self._resolve_and_play_trailer,
+            args=(token, vid),
+            daemon=True,
+        ).start()
+        return True
+
+    def _can_still_play_trailer(self, token, vid):
+        with self._trailer_lock:
+            if token != self._trailer_token:
+                return False
+        if self.isPlaying() or self.loading_title:
+            return False
+        try:
+            if xbmcgui.Window(10000).getProperty(LOADING_TITLE_PROP):
+                return False
+            if xbmc.getCondVisibility(
+                "Player.HasMedia | Window.IsActive(fullscreenvideo) | "
+                "Window.IsVisible(StreamPicker.xml) | Window.IsVisible(DialogSelect.xml) | "
+                "Window.IsVisible(DialogConfirm.xml) | Window.IsVisible(DialogBusy.xml)"
+            ):
+                return False
+            if not xbmc.getCondVisibility(
+                "ControlGroup(2000).HasFocus | Control.HasFocus(50) | Control.HasFocus(51) | "
+                "Control.HasFocus(54) | Control.HasFocus(55) | Control.HasFocus(56)"
+            ):
+                return False
+            focused_vid = trailer_resolver.extract_youtube_id(xbmc.getInfoLabel("ListItem.Trailer"))
+            if focused_vid != vid:
+                return False
+        except Exception:
+            return False
+        return True
+
+    def _resolve_and_play_trailer(self, token, vid):
+        """Resolve direct Google HTTPS HLS manifest in background thread (zero local server / zero 403 / zero UI freeze)."""
+        try:
+            res = trailer_resolver.resolve_direct_hls(vid, timeout=5)
+        except Exception as exc:
+            xbmc.log(f"[plugin.video.stremiobridge] Async trailer resolve error ({vid}): {exc}", xbmc.LOGWARNING)
+            return
+
+        if not res or res.get("unplayable") or not res.get("url"):
+            return
+
+        if not self._can_still_play_trailer(token, vid):
+            return
+
+        hls_url = res["url"]
+        ua = quote(res.get("user_agent") or "Mozilla/5.0", safe="")
+        li = xbmcgui.ListItem(path=hls_url)
+        li.setProperty("IsPlayable", "true")
+        li.setProperty("inputstream", "inputstream.adaptive")
+        li.setProperty("inputstream.adaptive.stream_headers", f"User-Agent={ua}")
+        li.setProperty("inputstream.adaptive.manifest_headers", f"User-Agent={ua}")
+        if hasattr(li, "setMimeType"):
+            li.setMimeType("application/vnd.apple.mpegurl")
+        if hasattr(li, "setContentLookup"):
+            li.setContentLookup(False)
+
+        if not self._can_still_play_trailer(token, vid):
+            return
+
+        try:
+            self._playing_trailer = True
+            xbmc.executebuiltin("Skin.SetString(TrailerPlaying, true)")
+            self.play(hls_url, li, windowed=True)
+        except Exception as exc:
+            self._playing_trailer = False
+            xbmc.executebuiltin("Skin.Reset(TrailerPlaying)")
+            xbmc.log(f"[plugin.video.stremiobridge] Async trailer play error ({vid}): {exc}", xbmc.LOGWARNING)
 
     def _clear_loading_overlay(self):
         try:
@@ -61,85 +163,6 @@ class _PlaybackTracker(xbmc.Player):
             self.loading_dlg = None
         self.loading_title = ""
         self.loading_started = 0.0
-
-    def _poll_trailer_request(self):
-        """Dispatch Nimbus Home trailer requests asynchronously so UI navigation never freezes."""
-        try:
-            win = xbmcgui.Window(10000)
-            raw_url = (win.getProperty(TRAILER_REQ_PROP) or "").strip()
-        except Exception:
-            return
-
-        if not raw_url:
-            return
-
-        try:
-            win.clearProperty(TRAILER_REQ_PROP)
-        except Exception:
-            pass
-
-        if self.isPlaying() or self.loading_title:
-            return
-        if xbmc.getCondVisibility("Window.IsVisible(DialogSelect.xml) | Window.IsVisible(DialogConfirm.xml) | Window.IsActive(fullscreenvideo)"):
-            return
-
-        with self._trailer_lock:
-            self._trailer_seq += 1
-            seq = self._trailer_seq
-
-        t = threading.Thread(target=self._resolve_and_play_trailer, args=(seq, raw_url), daemon=True)
-        t.start()
-
-    def _resolve_and_play_trailer(self, seq, raw_url):
-        """Resolve YouTube trailer in background (~0.25s) and start windowed playback without blocking UI."""
-        vid = trailer_resolver.extract_youtube_id(raw_url)
-        entry = None
-        if vid:
-            try:
-                entry = trailer_resolver.resolve_mpd_xml(vid, timeout=5)
-            except Exception as exc:
-                xbmc.log(f"[plugin.video.stremiobridge] fast trailer resolve warning: {exc}", xbmc.LOGWARNING)
-
-        # Verify user did not scroll away, open a menu, or start a real movie while resolving
-        with self._trailer_lock:
-            if seq != self._trailer_seq:
-                return
-        try:
-            win = xbmcgui.Window(10000)
-            if win.getProperty(LOADING_TITLE_PROP):
-                return
-        except Exception:
-            pass
-        if self.isPlaying():
-            return
-        if xbmc.getCondVisibility(
-            "Window.IsVisible(DialogSelect.xml) | Window.IsVisible(DialogConfirm.xml) | "
-            "Window.IsActive(fullscreenvideo) | ControlGroup(9000).HasFocus"
-        ):
-            return
-
-        focused_trailer = (xbmc.getInfoLabel("ListItem.Trailer") or "").strip()
-        if focused_trailer and focused_trailer != raw_url:
-            return
-
-        self._playing_trailer = True
-        xbmc.executebuiltin("Skin.SetString(TrailerPlaying, true)")
-
-        if entry and entry.get("mpd_xml"):
-            mpd_url = self._mpd_server.register(vid, entry["mpd_xml"])
-            li = xbmcgui.ListItem(path=mpd_url)
-            li.setProperty("inputstream", "inputstream.adaptive")
-            li.setProperty(
-                "inputstream.adaptive.stream_headers",
-                urlencode({"User-Agent": entry["user_agent"]}),
-            )
-            li.setMimeType("application/dash+xml")
-            li.setContentLookup(False)
-            xbmc.log(f"[plugin.video.stremiobridge] playing fast DASH trailer: {vid} via {mpd_url}", xbmc.LOGINFO)
-            self.play(mpd_url, li, windowed=True)
-        else:
-            # Clean fallback to YouTube addon if direct DASH resolution unavailable
-            xbmc.executebuiltin(f"PlayMedia({raw_url},1,noresume)")
 
     def _poll_loading_overlay(self):
         """Show a smooth background progress bar while Kodi's VideoPlayer demuxes/buffers a real movie/episode."""
@@ -210,10 +233,10 @@ class _PlaybackTracker(xbmc.Player):
             watch_history.clear_pending_playback(self.data_dir)
             return
         self.active_item = pending
-        self._playing_trailer = False
         self.last_time = float(pending.get("resume_time") or 0)
         self.last_total = float(pending.get("total_time") or 0)
         self.last_save = time.time()
+        self.play_started_wall = time.time()
         self.resumed = False
         self.switched_fullscreen = False
         watch_history.clear_pending_playback(self.data_dir)
@@ -269,52 +292,253 @@ class _PlaybackTracker(xbmc.Player):
                 pass
 
     def poll(self):
-        self._poll_trailer_request()
         is_loading = self._poll_loading_overlay()
         if not self.isPlayingVideo():
-            return is_loading
+            return is_loading, False
         if not self.active_item:
             self._attach_pending_if_available()
         if not self.active_item:
-            return is_loading
+            return is_loading, True
         if not self.switched_fullscreen:
             self._ensure_fullscreen_video()
         try:
             self.last_time = self.getTime()
             self.last_total = self.getTotalTime()
         except Exception:
-            return is_loading
+            return is_loading, True
         self._enrich_from_player()
         now = time.time()
         if now - self.last_save >= 5.0 and self.last_total > 0:
             watch_history.update_progress(self.data_dir, self.active_item, self.last_time, self.last_total)
             self.last_save = now
-        return is_loading
+        return is_loading, True
 
-    def _flush_stop(self, ended=False):
-        self._clear_loading_overlay()
-        if self._playing_trailer and not self.active_item:
-            self._playing_trailer = False
-            try:
-                xbmc.executebuiltin("Skin.Reset(TrailerPlaying)")
-            except Exception:
-                pass
-            return
-
-        if not self.active_item:
+    def _handle_next_episode(self, completed_item, prompt_play=False):
+        """Find the next episode, add it to Continue Watching, and optionally prompt to play now."""
+        imdb_id = (completed_item.get("imdb") or "").strip()
+        season = completed_item.get("season")
+        episode = completed_item.get("episode")
+        if not imdb_id or season is None or episode is None:
             return
         try:
-            if ended:
-                watch_history.remove_item(self.data_dir, self.active_item["key"])
-            elif self.last_total > 0 or self.last_time > 0:
-                watch_history.update_progress(self.data_dir, self.active_item, self.last_time, self.last_total)
+            next_ep = stremio.find_next_episode(
+                imdb_id,
+                season,
+                episode,
+                base_url=completed_item.get("base_url") or "",
+                timeout=6,
+            )
+        except Exception as exc:
+            xbmc.log(f"[plugin.video.stremiobridge] next episode lookup error: {exc}", xbmc.LOGWARNING)
+            return
+        if not next_ep:
+            return
+
+        try:
+            watch_history.queue_next_episode(self.data_dir, next_ep)
+        except Exception as exc:
+            xbmc.log(f"[plugin.video.stremiobridge] queue_next_episode error: {exc}", xbmc.LOGWARNING)
+
+        if not prompt_play or self.isPlaying():
+            return
+
+        ep_code = f"{int(next_ep['season'])}x{int(next_ep['episode']):02d}"
+        show_name = next_ep.get("show_title") or completed_item.get("show_title") or ""
+        ep_title = next_ep.get("title") or ep_code
+        msg = f"[B]{show_name}[/B]\n{ep_code} • {ep_title}\n\nDeseja reproduzir o próximo episódio agora?"
+        try:
+            dlg = xbmcgui.Dialog()
+            try:
+                play_now = dlg.yesno(
+                    "Próximo Episódio",
+                    msg,
+                    nolabel="Depois",
+                    yeslabel="Reproduzir agora",
+                    autoclose=12000,
+                )
+            except TypeError:
+                play_now = dlg.yesno("Próximo Episódio", msg)
+        except Exception:
+            play_now = False
+
+        if play_now and not self.isPlaying():
+            qs = urlencode({
+                k: v for k, v in (
+                    ("action", "play"),
+                    ("type", "series"),
+                    ("imdb", next_ep["imdb"]),
+                    ("season", next_ep["season"]),
+                    ("episode", next_ep["episode"]),
+                    ("title", ep_title),
+                    ("showname", show_name),
+                    ("year", next_ep.get("year") or ""),
+                    ("poster", next_ep.get("poster") or ""),
+                    ("fanart", next_ep.get("fanart") or ""),
+                    ("base_url", next_ep.get("base_url") or ""),
+                )
+                if v not in (None, "")
+            })
+            xbmc.executebuiltin(f"PlayMedia(plugin://plugin.video.stremiobridge/?{qs})")
+
+    def _offer_error_recovery(self, failed_item, auto_retry=False):
+        """Recover from mid-playback / demuxer failure: auto-try next preferred source or reopen StreamPicker."""
+        imdb_id = (failed_item.get("imdb") or "").strip()
+        if not imdb_id:
+            return
+        try:
+            xbmc.executebuiltin("Dialog.Close(okdialog,true)")
+        except Exception:
+            pass
+        time.sleep(0.5)
+        if self.isPlaying():
+            return
+
+        title = failed_item.get("title") or failed_item.get("show_title") or imdb_id
+        prev_excluded = list(failed_item.get("exclude_urls") or [])
+        failed_src = (failed_item.get("source_url") or failed_item.get("stream_url") or "").strip()
+        if failed_src and failed_src not in prev_excluded:
+            prev_excluded.append(failed_src)
+        retry_count = int(failed_item.get("retry_count") or 0)
+
+        if auto_retry and retry_count < 2:
+            try:
+                xbmcgui.Dialog().notification(
+                    "Stremio Bridge",
+                    f"Servidor falhou • Tentando próxima fonte ({retry_count + 2}/3)...",
+                    xbmcgui.NOTIFICATION_WARNING,
+                    3500,
+                )
+            except Exception:
+                pass
+            qs = urlencode({
+                k: v for k, v in (
+                    ("action", "play"),
+                    ("type", failed_item.get("media_type") or "movie"),
+                    ("imdb", imdb_id),
+                    ("season", failed_item.get("season")),
+                    ("episode", failed_item.get("episode")),
+                    ("title", failed_item.get("title") or ""),
+                    ("showname", failed_item.get("show_title") or ""),
+                    ("year", failed_item.get("year") or ""),
+                    ("poster", failed_item.get("poster") or ""),
+                    ("fanart", failed_item.get("fanart") or ""),
+                    ("base_url", failed_item.get("base_url") or ""),
+                    ("exclude_urls", "||".join(prev_excluded)),
+                    ("retry_count", str(retry_count + 1)),
+                )
+                if v not in (None, "")
+            })
+            xbmc.executebuiltin(f"PlayMedia(plugin://plugin.video.stremiobridge/?{qs})")
+            return
+
+        try:
+            dlg = xbmcgui.Dialog()
+            try:
+                retry = dlg.yesno(
+                    "Erro na Reprodução",
+                    f"O servidor de [B]{title}[/B] falhou durante a reprodução.\n\nDeseja abrir a listagem para escolher outra fonte?",
+                    nolabel="Fechar",
+                    yeslabel="Escolher outra fonte",
+                    autoclose=15000,
+                )
+            except TypeError:
+                retry = dlg.yesno("Erro na Reprodução", f"Falha ao reproduzir {title}. Escolher outra fonte?")
+        except Exception:
+            retry = False
+
+        if retry and not self.isPlaying():
+            qs = urlencode({
+                k: v for k, v in (
+                    ("action", "play"),
+                    ("type", failed_item.get("media_type") or "movie"),
+                    ("imdb", imdb_id),
+                    ("season", failed_item.get("season")),
+                    ("episode", failed_item.get("episode")),
+                    ("title", failed_item.get("title") or ""),
+                    ("showname", failed_item.get("show_title") or ""),
+                    ("year", failed_item.get("year") or ""),
+                    ("poster", failed_item.get("poster") or ""),
+                    ("fanart", failed_item.get("fanart") or ""),
+                    ("base_url", failed_item.get("base_url") or ""),
+                    ("force_list", "1"),
+                    ("exclude_urls", "||".join(prev_excluded)),
+                )
+                if v not in (None, "")
+            })
+            xbmc.executebuiltin(f"PlayMedia(plugin://plugin.video.stremiobridge/?{qs})")
+
+    def _flush_stop(self, ended=False, errored=False):
+        self._clear_loading_overlay()
+        if not self.active_item:
+            # Catch demuxer/open failures that fire onPlayBackError BEFORE onAVStarted attached pending_playback
+            if errored or ended:
+                pending = watch_history.get_pending_playback(self.data_dir)
+                if pending and (time.time() - float(pending.get("started_at") or 0) < 60):
+                    self.active_item = pending
+                    self.play_started_wall = float(pending.get("started_at") or time.time())
+                    watch_history.clear_pending_playback(self.data_dir)
+                    errored = True
+                    ended = False
+            if not self.active_item:
+                if self._playing_trailer:
+                    self._playing_trailer = False
+                    try:
+                        xbmc.executebuiltin("Skin.Reset(TrailerPlaying)")
+                    except Exception:
+                        pass
+                return
+
+        finished_item = dict(self.active_item)
+        wall_elapsed = (time.time() - self.play_started_wall) if self.play_started_wall else 999.0
+        # Premature EOF (e.g. HTTP 406 / dropped proxy socket < 15s into a movie/episode) is a server error, NOT completion
+        if ended and not errored and wall_elapsed < 15.0 and self.last_time < 30.0 and (self.last_total == 0 or self.last_total >= 120):
+            xbmc.log(
+                f"[plugin.video.stremiobridge] Premature playback EOF ({wall_elapsed:.1f}s) treated as server error",
+                xbmc.LOGWARNING,
+            )
+            errored = True
+            ended = False
+
+        pct = (self.last_time / self.last_total * 100.0) if self.last_total > 0 else 0.0
+        completed = (not errored) and (ended or (self.last_total >= 60 and pct >= watch_history.COMPLETE_PERCENT_THRESHOLD))
+
+        try:
+            if completed:
+                watch_history.remove_item(self.data_dir, finished_item["key"])
+            elif not errored and (self.last_total > 0 or self.last_time > 0):
+                watch_history.update_progress(self.data_dir, finished_item, self.last_time, self.last_total)
         except Exception as exc:
             xbmc.log(f"[plugin.video.stremiobridge] watch_history flush error: {exc}", xbmc.LOGWARNING)
+
         self.active_item = None
         self.last_time = 0.0
         self.last_total = 0.0
+        self.play_started_wall = 0.0
         self.resumed = False
         self.switched_fullscreen = False
+
+        try:
+            addon = xbmcaddon.Addon()
+            auto_next = addon.getSetting("auto_next_episode") != "false"
+            err_recovery = addon.getSetting("playback_error_recovery") != "false"
+            auto_play = addon.getSetting("auto_play_first") == "true"
+        except Exception:
+            auto_next = True
+            err_recovery = True
+            auto_play = False
+
+        if errored and err_recovery:
+            threading.Thread(
+                target=self._offer_error_recovery,
+                args=(finished_item, auto_play),
+                daemon=True,
+            ).start()
+        elif completed and auto_next and finished_item.get("media_type") == "series":
+            threading.Thread(
+                target=self._handle_next_episode,
+                args=(finished_item, ended),
+                daemon=True,
+            ).start()
 
     def onPlayBackPaused(self):  # noqa: N802
         if self.active_item and self.last_total > 0:
@@ -322,13 +546,13 @@ class _PlaybackTracker(xbmc.Player):
             self.last_save = time.time()
 
     def onPlayBackError(self):  # noqa: N802
-        self._flush_stop(ended=False)
+        self._flush_stop(ended=False, errored=True)
 
     def onPlayBackStopped(self):  # noqa: N802
-        self._flush_stop(ended=False)
+        self._flush_stop(ended=False, errored=False)
 
     def onPlayBackEnded(self):  # noqa: N802
-        self._flush_stop(ended=True)
+        self._flush_stop(ended=True, errored=False)
 
 
 def main():
@@ -340,20 +564,36 @@ def main():
         except Exception as exc:
             xbmc.log(f"[plugin.video.stremiobridge] auto setup failed: {exc}", xbmc.LOGERROR)
     else:
-        # Quietly keep Nimbus Timers.xml (TV series + async trailers) and YouTube settings upgraded
         try:
             addons_dir = xbmcvfs.translatePath("special://home/addons/")
             userdata_dir = xbmcvfs.translatePath("special://profile/")
             setup_wizard.patch_nimbus_trailer_timer(addons_dir)
+            setup_wizard.patch_nimbus_performance(addons_dir)
             setup_wizard.configure_youtube(userdata_dir)
+            setup_wizard.configure_tmdb_helper(userdata_dir)
+            setup_wizard.configure_kodi_performance(userdata_dir)
+            setup_wizard.apply_nimbus_card_views(userdata_dir)
         except Exception:
             pass
+
+    # Pre-warm YouTube IOS_HLS visitorData in background so the very first trailer resolves fast
+    threading.Thread(target=trailer_resolver.warm_visitor_data, args=(5,), daemon=True).start()
+    try:
+        xbmcgui.Window(10000).setProperty("stremiobridge.ready", "true")
+    except Exception:
+        pass
 
     monitor = xbmc.Monitor()
     tracker = _PlaybackTracker(_get_data_dir())
     while not monitor.abortRequested():
-        is_loading = tracker.poll()
-        wait_secs = 0.25 if not is_loading else 0.5
+        tracker._poll_trailer_request()
+        is_loading, is_playing = tracker.poll()
+        if is_playing:
+            wait_secs = 0.5
+        elif is_loading:
+            wait_secs = 0.3
+        else:
+            wait_secs = 0.15
         if monitor.waitForAbort(wait_secs):
             break
     tracker.shutdown()
